@@ -10,9 +10,9 @@
 #include <QTimer>
 #include <QPlainTextEdit>
 #include <QByteArray>
+#include <memory>
 #include <gcapture.h>
 #include <cstdint>
-#include <memory>
 #include "inputinfodialog.h"
 #include "displayinfodialog.h"
 #include "procamp.h"
@@ -115,6 +115,7 @@ private:
     CaptureDeviceInfo captureInfo_;
     DisplayOutputInfo displayInfo_;
     previewwindow *previewWindow_ = nullptr;
+    std::unique_ptr<AiModuleLoader> aiModule_;
     class TiffAnalysisDialog *tiffAnalysisDlg_ = nullptr;
     TiffBitDepthReport lastTiffReport_{};
 
@@ -133,7 +134,6 @@ private:
     QString lastRuntimeStatusText_;
     bool suppressAuxDialogRefresh_ = false;
     bool openingTiffDialog_ = false;
-    std::unique_ptr<AiModuleLoader> aiModule_;
     void updateRuntimeStatusUi();
     int currentDeviceIndex() const;
     QString currentDeviceText() const;
@@ -158,7 +158,8 @@ private:
     void initializeDeviceList();
     void initializeGpuList();
     void setupConnections();
-    void setupAiModule();
+    void initializeAiModule();
+    QString findDefaultAiModelPath() const;
     void logStartupInfo();
     void resetRuntimeTracking();
     void clearPreviewSurface();

@@ -1,4 +1,8 @@
 #include "mainwindow.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
 #include "gcapture.h"
 
 #include "./ui_mainwindow.h"
@@ -242,40 +246,97 @@ MainWindow::MainWindow(QWidget *parent)
     setupConnections();
 
     g_mainWindow = this;
-    setupAiModule();
     logStartupInfo();
+
+    initializeAiModule();
 }
+
+void MainWindow::initializeAiModule()
+{
+    aiModule_ = std::make_unique<AiModuleLoader>();
+    if (!aiModule_->load())
+    {
+        postLog(QStringLiteral("[AI] load gai.dll failed: %1").arg(aiModule_->lastError()), true);
+        return;
+    }
+
+    postLog(QStringLiteral("[AI] module loaded: %1").arg(aiModule_->versionString()));
+    const QString buildInfo = aiModule_->buildInfoString();
+    if (!buildInfo.isEmpty())
+        postLog(QStringLiteral("[AI] build: %1").arg(buildInfo));
+
+    if (!aiModule_->createInstance())
+    {
+        postLog(QStringLiteral("[AI] create instance failed: %1").arg(aiModule_->lastError()), true);
+        return;
+    }
+
+    if (!aiModule_->initialize(0))
+    {
+        postLog(QStringLiteral("[AI] initialize failed: %1").arg(aiModule_->lastError()), true);
+        return;
+    }
+
+    postLog(QStringLiteral("[AI] initialize OK. backend=%1 ort=%2")
+                .arg(aiModule_->activeBackend())
+                .arg(aiModule_->ortEnabled() ? QStringLiteral("ON") : QStringLiteral("OFF")));
+
+    const QString aiLastError = aiModule_->moduleLastError();
+    if (!aiLastError.isEmpty())
+        postLog(QStringLiteral("[AI] note: %1").arg(aiLastError));
+
+    if (!aiModule_->ortEnabled())
+        return;
+
+    const QString modelPath = findDefaultAiModelPath();
+    if (modelPath.isEmpty())
+    {
+        postLog(QStringLiteral("[AI] no default model found. Put an .onnx file at ./models/face_detection_yunet_2023mar.onnx or set GAI_MODEL_PATH."));
+        return;
+    }
+
+    if (!aiModule_->loadModel(modelPath))
+    {
+        postLog(QStringLiteral("[AI] load model failed: %1").arg(aiModule_->lastError()), true);
+        return;
+    }
+
+    postLog(QStringLiteral("[AI] load model OK: %1").arg(QDir::toNativeSeparators(modelPath)));
+}
+
+QString MainWindow::findDefaultAiModelPath() const
+{
+    const QString envPath = qEnvironmentVariable("GAI_MODEL_PATH");
+    if (!envPath.isEmpty() && QFileInfo::exists(envPath))
+        return QFileInfo(envPath).absoluteFilePath();
+
+    const QDir appDir(QCoreApplication::applicationDirPath());
+    const QStringList candidates = {
+        QStringLiteral("models/face_detection_yunet_2023mar.onnx"),
+        QStringLiteral("models/face_detection_yunet_2022mar.onnx"),
+        QStringLiteral("models/face_detector.onnx"),
+        QStringLiteral("models/model.onnx")
+    };
+
+    for (const QString &rel : candidates)
+    {
+        const QString full = appDir.filePath(rel);
+        if (QFileInfo::exists(full))
+            return QFileInfo(full).absoluteFilePath();
+    }
+
+    return QString();
+}
+
 
 MainWindow::~MainWindow()
 {
     if (g_mainWindow == this)
         g_mainWindow = nullptr;
+    aiModule_.reset();
     delete tiffAnalysisDlg_;
     delete previewWindow_;
     delete ui;
-}
-
-void MainWindow::setupAiModule()
-{
-    aiModule_ = std::make_unique<AiModuleLoader>();
-
-    QString message;
-    if (!aiModule_->load(&message))
-    {
-        MainWindow::postLog(QStringLiteral("[AI] %1").arg(message));
-        return;
-    }
-
-    MainWindow::postLog(QStringLiteral("[AI] %1").arg(message));
-
-    message.clear();
-    if (!aiModule_->initialize(0, &message))
-    {
-        MainWindow::postLog(QStringLiteral("[AI] %1").arg(message), true);
-        return;
-    }
-
-    MainWindow::postLog(QStringLiteral("[AI] %1").arg(message));
 }
 
 void MainWindow::closeEvent(QCloseEvent *event)
