@@ -33,6 +33,8 @@ set(VIEWER_SOURCES
   tiff_analyzer.cpp
   tiffanalysisdialog.h
   tiffanalysisdialog.cpp
+  ai/ai_module_loader.h
+  ai/ai_module_loader.cpp
 )
 
 if (QT_VERSION_MAJOR GREATER_EQUAL 6)
@@ -109,6 +111,13 @@ add_custom_command(TARGET qt6_viewer POST_BUILD
 add_custom_command(TARGET qt6_viewer POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
     $<TARGET_FILE:gdisplay>
+    $<TARGET_FILE_DIR:qt6_viewer>
+)
+
+# Copy gai.dll next to qt6_viewer.exe
+add_custom_command(TARGET qt6_viewer POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    $<TARGET_FILE:gai>
     $<TARGET_FILE_DIR:qt6_viewer>
 )
 

@@ -21,6 +21,7 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 # SDK / DLLs
 add_subdirectory(sdk/gcapture)
 add_subdirectory(sdk/gdisplay)
+add_subdirectory(sdk/gai)
 
 # Apps / demos
 add_subdirectory(apps/qt6_viewer)

@@ -21,6 +21,7 @@
 #include "edid_reader.h"
 #include "tiffanalysisdialog.h"
 #include "tiff_analyzer.h"
+#include "ai/ai_module_loader.h"
 #include <QFileDialog>
 #include <QFileInfo>
 #ifdef _WIN32
@@ -241,6 +242,7 @@ MainWindow::MainWindow(QWidget *parent)
     setupConnections();
 
     g_mainWindow = this;
+    setupAiModule();
     logStartupInfo();
 }
 
@@ -251,6 +253,29 @@ MainWindow::~MainWindow()
     delete tiffAnalysisDlg_;
     delete previewWindow_;
     delete ui;
+}
+
+void MainWindow::setupAiModule()
+{
+    aiModule_ = std::make_unique<AiModuleLoader>();
+
+    QString message;
+    if (!aiModule_->load(&message))
+    {
+        MainWindow::postLog(QStringLiteral("[AI] %1").arg(message));
+        return;
+    }
+
+    MainWindow::postLog(QStringLiteral("[AI] %1").arg(message));
+
+    message.clear();
+    if (!aiModule_->initialize(0, &message))
+    {
+        MainWindow::postLog(QStringLiteral("[AI] %1").arg(message), true);
+        return;
+    }
+
+    MainWindow::postLog(QStringLiteral("[AI] %1").arg(message));
 }
 
 void MainWindow::closeEvent(QCloseEvent *event)

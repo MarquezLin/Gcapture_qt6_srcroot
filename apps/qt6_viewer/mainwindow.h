@@ -12,6 +12,7 @@
 #include <QByteArray>
 #include <gcapture.h>
 #include <cstdint>
+#include <memory>
 #include "inputinfodialog.h"
 #include "displayinfodialog.h"
 #include "procamp.h"
@@ -33,6 +34,7 @@ QT_END_NAMESPACE
 
 class inputinfodialog;
 class previewwindow;
+class AiModuleLoader;
 
 class MainWindow : public QMainWindow
 {
@@ -131,6 +133,7 @@ private:
     QString lastRuntimeStatusText_;
     bool suppressAuxDialogRefresh_ = false;
     bool openingTiffDialog_ = false;
+    std::unique_ptr<AiModuleLoader> aiModule_;
     void updateRuntimeStatusUi();
     int currentDeviceIndex() const;
     QString currentDeviceText() const;
@@ -155,6 +158,7 @@ private:
     void initializeDeviceList();
     void initializeGpuList();
     void setupConnections();
+    void setupAiModule();
     void logStartupInfo();
     void resetRuntimeTracking();
     void clearPreviewSurface();
