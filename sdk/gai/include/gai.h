@@ -31,6 +31,15 @@ enum
     GAI_STATUS_RUNTIME_ERROR = -4,
 };
 
+typedef struct gai_face_t
+{
+    float x;
+    float y;
+    float w;
+    float h;
+    float score;
+} gai_face_t;
+
 GAI_API const char* gai_get_version_string(void);
 GAI_API const char* gai_get_build_info_string(void);
 
@@ -39,6 +48,9 @@ GAI_API void gai_destroy(gai_handle h);
 
 GAI_API int gai_initialize(gai_handle h, int backend);
 GAI_API int gai_load_model(gai_handle h, const wchar_t* model_path);
+GAI_API int gai_run_bgra_test(gai_handle h, const unsigned char* data, int width, int height, int stride);
+GAI_API int gai_get_last_face_count(gai_handle h);
+GAI_API int gai_get_last_face(gai_handle h, int index, gai_face_t* out_face);
 GAI_API int gai_get_active_backend(gai_handle h);
 GAI_API int gai_is_ort_enabled(gai_handle h);
 GAI_API const char* gai_get_last_error(gai_handle h);

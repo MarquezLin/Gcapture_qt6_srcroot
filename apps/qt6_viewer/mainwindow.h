@@ -158,9 +158,11 @@ private:
     void initializeDeviceList();
     void initializeGpuList();
     void setupConnections();
+    void logStartupInfo();
     void initializeAiModule();
     QString findDefaultAiModelPath() const;
-    void logStartupInfo();
+    QString findDefaultAiTestImagePath() const;
+    void runAiSmokeTest(const QString &imagePath);
     void resetRuntimeTracking();
     void clearPreviewSurface();
     void closeCaptureSession();

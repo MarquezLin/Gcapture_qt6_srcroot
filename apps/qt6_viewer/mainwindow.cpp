@@ -1,8 +1,4 @@
 #include "mainwindow.h"
-
-#include <QCoreApplication>
-#include <QDir>
-#include <QFileInfo>
 #include "gcapture.h"
 
 #include "./ui_mainwindow.h"
@@ -247,9 +243,9 @@ MainWindow::MainWindow(QWidget *parent)
 
     g_mainWindow = this;
     logStartupInfo();
-
     initializeAiModule();
 }
+
 
 void MainWindow::initializeAiModule()
 {
@@ -285,9 +281,6 @@ void MainWindow::initializeAiModule()
     if (!aiLastError.isEmpty())
         postLog(QStringLiteral("[AI] note: %1").arg(aiLastError));
 
-    if (!aiModule_->ortEnabled())
-        return;
-
     const QString modelPath = findDefaultAiModelPath();
     if (modelPath.isEmpty())
     {
@@ -301,14 +294,23 @@ void MainWindow::initializeAiModule()
         return;
     }
 
-    postLog(QStringLiteral("[AI] load model OK: %1").arg(QDir::toNativeSeparators(modelPath)));
+    postLog(QStringLiteral("[AI] load model OK: %1").arg(modelPath));
+
+    const QString testImagePath = findDefaultAiTestImagePath();
+    if (testImagePath.isEmpty())
+    {
+        postLog(QStringLiteral("[AI] no default test image found. Put a BGRA-readable image at ./models/face_test.jpg or set GAI_TEST_IMAGE_PATH."));
+        return;
+    }
+
+    runAiSmokeTest(testImagePath);
 }
 
 QString MainWindow::findDefaultAiModelPath() const
 {
     const QString envPath = qEnvironmentVariable("GAI_MODEL_PATH");
     if (!envPath.isEmpty() && QFileInfo::exists(envPath))
-        return QFileInfo(envPath).absoluteFilePath();
+        return QDir::cleanPath(envPath);
 
     const QDir appDir(QCoreApplication::applicationDirPath());
     const QStringList candidates = {
@@ -320,14 +322,75 @@ QString MainWindow::findDefaultAiModelPath() const
 
     for (const QString &rel : candidates)
     {
-        const QString full = appDir.filePath(rel);
-        if (QFileInfo::exists(full))
-            return QFileInfo(full).absoluteFilePath();
+        const QString abs = appDir.filePath(rel);
+        if (QFileInfo::exists(abs))
+            return abs;
     }
-
     return QString();
 }
 
+QString MainWindow::findDefaultAiTestImagePath() const
+{
+    const QString envPath = qEnvironmentVariable("GAI_TEST_IMAGE_PATH");
+    if (!envPath.isEmpty() && QFileInfo::exists(envPath))
+        return QDir::cleanPath(envPath);
+
+    const QDir appDir(QCoreApplication::applicationDirPath());
+    const QStringList candidates = {
+        QStringLiteral("models/face_test.png"),
+        QStringLiteral("models/face_test.jpg"),
+        QStringLiteral("models/face_test.jpeg"),
+        QStringLiteral("models/test.jpg"),
+        QStringLiteral("models/test.png")
+    };
+
+    for (const QString &rel : candidates)
+    {
+        const QString abs = appDir.filePath(rel);
+        if (QFileInfo::exists(abs))
+            return abs;
+    }
+    return QString();
+}
+
+void MainWindow::runAiSmokeTest(const QString &imagePath)
+{
+    if (!aiModule_)
+        return;
+
+    QImage img(imagePath);
+    if (img.isNull())
+    {
+        postLog(QStringLiteral("[AI] test image load failed: %1").arg(imagePath), true);
+        return;
+    }
+
+    QImage bgra = img.convertToFormat(QImage::Format_ARGB32);
+    if (!aiModule_->runBgraTest(bgra.constBits(), bgra.width(), bgra.height(), bgra.bytesPerLine()))
+    {
+        postLog(QStringLiteral("[AI] test image inference failed: %1").arg(aiModule_->lastError()), true);
+        return;
+    }
+
+    const int faceCount = aiModule_->lastFaceCount();
+    postLog(QStringLiteral("[AI] test image inference OK: %1 | faces=%2")
+                .arg(imagePath)
+                .arg(faceCount));
+
+    for (int i = 0; i < faceCount; ++i)
+    {
+        AiModuleLoader::FaceResult face;
+        if (!aiModule_->lastFace(i, face))
+            continue;
+        postLog(QStringLiteral("[AI] face[%1]: x=%2 y=%3 w=%4 h=%5 score=%6")
+                    .arg(i)
+                    .arg(QString::number(face.x, 'f', 1))
+                    .arg(QString::number(face.y, 'f', 1))
+                    .arg(QString::number(face.w, 'f', 1))
+                    .arg(QString::number(face.h, 'f', 1))
+                    .arg(QString::number(face.score, 'f', 3)));
+    }
+}
 
 MainWindow::~MainWindow()
 {

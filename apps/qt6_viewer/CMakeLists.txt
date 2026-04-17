@@ -168,15 +168,3 @@ install(TARGETS qt6_viewer
 if (QT_VERSION_MAJOR EQUAL 6)
   qt_finalize_executable(qt6_viewer)
 endif()
-
-# Copy models README next to qt6_viewer.exe
-set(AI_MODELS_README "${CMAKE_CURRENT_SOURCE_DIR}/models/README.txt")
-if (EXISTS "${AI_MODELS_README}")
-  add_custom_command(TARGET qt6_viewer POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory
-      $<TARGET_FILE_DIR:qt6_viewer>/models
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-      "${AI_MODELS_README}"
-      $<TARGET_FILE_DIR:qt6_viewer>/models/README.txt
-  )
-endif()
