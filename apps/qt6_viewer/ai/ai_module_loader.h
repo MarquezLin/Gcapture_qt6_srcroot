@@ -37,6 +37,8 @@ public:
     bool ortEnabled() const;
     int activeBackend() const;
     QString moduleLastError() const;
+    QString modelIoReport() const;
+    QString lastRunReport() const;
 
 private:
     struct GaiFacePod
@@ -60,6 +62,8 @@ private:
     using FnGetActiveBackend = int (*)(void*);
     using FnIsOrtEnabled = int (*)(void*);
     using FnGetLastError = const char* (*)(void*);
+    using FnGetModelIoReport = const char* (*)(void*);
+    using FnGetLastRunReport = const char* (*)(void*);
 
     bool resolveSymbols();
 
@@ -79,4 +83,6 @@ private:
     FnGetActiveBackend fnGetActiveBackend_ = nullptr;
     FnIsOrtEnabled fnIsOrtEnabled_ = nullptr;
     FnGetLastError fnGetLastError_ = nullptr;
+    FnGetModelIoReport fnGetModelIoReport_ = nullptr;
+    FnGetLastRunReport fnGetLastRunReport_ = nullptr;
 };

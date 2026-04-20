@@ -58,6 +58,8 @@ void AiModuleLoader::unload()
     fnGetActiveBackend_ = nullptr;
     fnIsOrtEnabled_ = nullptr;
     fnGetLastError_ = nullptr;
+    fnGetModelIoReport_ = nullptr;
+    fnGetLastRunReport_ = nullptr;
 }
 
 bool AiModuleLoader::isLoaded() const
@@ -197,6 +199,16 @@ QString AiModuleLoader::moduleLastError() const
     return (handle_ && fnGetLastError_) ? QString::fromUtf8(fnGetLastError_(handle_)) : QString();
 }
 
+QString AiModuleLoader::modelIoReport() const
+{
+    return (handle_ && fnGetModelIoReport_) ? QString::fromUtf8(fnGetModelIoReport_(handle_)) : QString();
+}
+
+QString AiModuleLoader::lastRunReport() const
+{
+    return (handle_ && fnGetLastRunReport_) ? QString::fromUtf8(fnGetLastRunReport_(handle_)) : QString();
+}
+
 bool AiModuleLoader::resolveSymbols()
 {
     fnGetVersionString_ = reinterpret_cast<FnGetVersionString>(lib_.resolve("gai_get_version_string"));
@@ -211,10 +223,12 @@ bool AiModuleLoader::resolveSymbols()
     fnGetActiveBackend_ = reinterpret_cast<FnGetActiveBackend>(lib_.resolve("gai_get_active_backend"));
     fnIsOrtEnabled_ = reinterpret_cast<FnIsOrtEnabled>(lib_.resolve("gai_is_ort_enabled"));
     fnGetLastError_ = reinterpret_cast<FnGetLastError>(lib_.resolve("gai_get_last_error"));
+    fnGetModelIoReport_ = reinterpret_cast<FnGetModelIoReport>(lib_.resolve("gai_get_model_io_report"));
+    fnGetLastRunReport_ = reinterpret_cast<FnGetLastRunReport>(lib_.resolve("gai_get_last_run_report"));
 
     if (!fnGetVersionString_ || !fnGetBuildInfoString_ || !fnCreate_ || !fnDestroy_ ||
         !fnInitialize_ || !fnLoadModel_ || !fnRunBgraTest_ || !fnGetLastFaceCount_ || !fnGetLastFace_ ||
-        !fnGetActiveBackend_ || !fnIsOrtEnabled_ || !fnGetLastError_)
+        !fnGetActiveBackend_ || !fnIsOrtEnabled_ || !fnGetLastError_ || !fnGetModelIoReport_ || !fnGetLastRunReport_)
     {
         lastError_ = QStringLiteral("Failed to resolve one or more gai symbols from %1").arg(lib_.fileName());
         return false;

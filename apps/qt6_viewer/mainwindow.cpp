@@ -4,6 +4,7 @@
 #include "./ui_mainwindow.h"
 #include <QVBoxLayout>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QComboBox>
 #include <QMessageBox>
 #include <QPixmap>
@@ -129,7 +130,6 @@ namespace
         }
     }
 
-
     static QImage framePacketToQImage(const gcap_frame_packet_t &pkt)
     {
         if (pkt.width <= 0 || pkt.height <= 0 || pkt.plane_count <= 0 || !pkt.data[0])
@@ -246,7 +246,6 @@ MainWindow::MainWindow(QWidget *parent)
     initializeAiModule();
 }
 
-
 void MainWindow::initializeAiModule()
 {
     aiModule_ = std::make_unique<AiModuleLoader>();
@@ -295,6 +294,13 @@ void MainWindow::initializeAiModule()
     }
 
     postLog(QStringLiteral("[AI] load model OK: %1").arg(modelPath));
+    const QString modelIoReport = aiModule_->modelIoReport();
+    if (!modelIoReport.isEmpty())
+    {
+        const QStringList lines = modelIoReport.split(QRegularExpression(QStringLiteral("[\r\n]+")), Qt::SkipEmptyParts);
+        for (const QString &line : lines)
+            postLog(QStringLiteral("[AI] %1").arg(line.trimmed()));
+    }
 
     const QString testImagePath = findDefaultAiTestImagePath();
     if (testImagePath.isEmpty())
@@ -317,8 +323,7 @@ QString MainWindow::findDefaultAiModelPath() const
         QStringLiteral("models/face_detection_yunet_2023mar.onnx"),
         QStringLiteral("models/face_detection_yunet_2022mar.onnx"),
         QStringLiteral("models/face_detector.onnx"),
-        QStringLiteral("models/model.onnx")
-    };
+        QStringLiteral("models/model.onnx")};
 
     for (const QString &rel : candidates)
     {
@@ -341,8 +346,7 @@ QString MainWindow::findDefaultAiTestImagePath() const
         QStringLiteral("models/face_test.jpg"),
         QStringLiteral("models/face_test.jpeg"),
         QStringLiteral("models/test.jpg"),
-        QStringLiteral("models/test.png")
-    };
+        QStringLiteral("models/test.png")};
 
     for (const QString &rel : candidates)
     {
@@ -369,7 +373,24 @@ void MainWindow::runAiSmokeTest(const QString &imagePath)
     if (!aiModule_->runBgraTest(bgra.constBits(), bgra.width(), bgra.height(), bgra.bytesPerLine()))
     {
         postLog(QStringLiteral("[AI] test image inference failed: %1").arg(aiModule_->lastError()), true);
+        const QString runReport = aiModule_->lastRunReport();
+        if (!runReport.isEmpty())
+        {
+            const QStringList lines = runReport.split(QRegularExpression(QStringLiteral("[\r\n]+")), Qt::SkipEmptyParts);
+            for (const QString &line : lines)
+                postLog(QStringLiteral("[AI] %1").arg(line.trimmed()));
+            postLog(QStringLiteral("[AI] raw outputs collected."));
+        }
         return;
+    }
+
+    const QString runReport = aiModule_->lastRunReport();
+    if (!runReport.isEmpty())
+    {
+        const QStringList lines = runReport.split(QRegularExpression(QStringLiteral("[\r\n]+")), Qt::SkipEmptyParts);
+        for (const QString &line : lines)
+            postLog(QStringLiteral("[AI] %1").arg(line.trimmed()));
+        postLog(QStringLiteral("[AI] raw outputs collected."));
     }
 
     const int faceCount = aiModule_->lastFaceCount();
@@ -680,8 +701,7 @@ void MainWindow::setupRuntimeStatusTimer()
 
                     if (DpinfoDlg_ && DpinfoDlg_->isVisible())
                         DpinfoDlg_->setInfoText(formatDisplayOutputInfo(displayInfo_));
-                }
-            });
+                } });
     runtimeStatusTimer_->start();
 }
 
@@ -849,8 +869,7 @@ void MainWindow::setupConnections()
                     {
                         infoDlg_->setInfoText(lastInfoText_);
                         infoDlg_->setPropertyPages(captureInfo_.propertyPages);
-                    }
-                });
+                    } });
     }
 
 #ifdef _WIN32
@@ -933,7 +952,6 @@ void MainWindow::appendDebugLog(const QString &line)
     const QString ts = QDateTime::currentDateTime().toString("HH:mm:ss.zzz");
     debugText_->appendPlainText(QStringLiteral("[%1] %2").arg(ts, line));
 }
-
 
 void MainWindow::onOpenTiffAnalyze()
 {

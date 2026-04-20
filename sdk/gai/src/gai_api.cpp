@@ -65,6 +65,56 @@ namespace
         return oss.str();
     }
 
+    static const char *tensorElementTypeToString(ONNXTensorElementDataType t)
+    {
+        switch (t)
+        {
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT: return "float";
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8: return "uint8";
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8: return "int8";
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16: return "uint16";
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16: return "int16";
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32: return "int32";
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64: return "int64";
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL: return "bool";
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE: return "double";
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32: return "uint32";
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64: return "uint64";
+        default: return "unknown";
+        }
+    }
+
+    static std::string shapeToString(const std::vector<int64_t> &shape)
+    {
+        std::ostringstream oss;
+        oss << "[";
+        for (size_t i = 0; i < shape.size(); ++i)
+        {
+            if (i)
+                oss << ", ";
+            oss << shape[i];
+        }
+        oss << "]";
+        return oss.str();
+    }
+
+    static std::string appendTensorInfoLine(const char *kind, size_t index, const std::string &name, const Ort::TypeInfo &typeInfo)
+    {
+        std::ostringstream oss;
+        oss << kind << "[" << index << "] name=" << name;
+        try
+        {
+            auto tensorInfo = typeInfo.GetTensorTypeAndShapeInfo();
+            oss << " type=" << tensorElementTypeToString(tensorInfo.GetElementType())
+                << " shape=" << shapeToString(tensorInfo.GetShape());
+        }
+        catch (...)
+        {
+            oss << " type=<non-tensor-or-unavailable>";
+        }
+        return oss.str();
+    }
+
     struct FaceResult
     {
         float x = 0.0f;
@@ -82,6 +132,8 @@ namespace
         bool initialized = false;
         bool ortEnabled = false;
         std::string lastError;
+        std::string modelIoReport;
+        std::string lastRunReport;
         std::wstring loadedModelPath;
         std::vector<FaceResult> lastFaces;
 
@@ -145,6 +197,19 @@ namespace
             inst.inputNamePtrs.push_back(s.c_str());
         for (const auto &s : inst.outputNames)
             inst.outputNamePtrs.push_back(s.c_str());
+
+        std::ostringstream report;
+        report << "Model IO metadata" << "\n";
+        report << "input_count=" << inputCount << " output_count=" << outputCount;
+        for (size_t i = 0; i < inputCount; ++i)
+        {
+            report << "\n" << appendTensorInfoLine("input", i, inst.inputNames[i], inst.session->GetInputTypeInfo(i));
+        }
+        for (size_t i = 0; i < outputCount; ++i)
+        {
+            report << "\n" << appendTensorInfoLine("output", i, inst.outputNames[i], inst.session->GetOutputTypeInfo(i));
+        }
+        inst.modelIoReport = report.str();
 
         auto inputTypeInfo = inst.session->GetInputTypeInfo(0);
         auto inputTensorInfo = inputTypeInfo.GetTensorTypeAndShapeInfo();
@@ -333,6 +398,8 @@ extern "C" GAI_API int gai_initialize(gai_handle h, int backend)
     inst->initialized = false;
     inst->ortEnabled = false;
     inst->lastError.clear();
+    inst->modelIoReport.clear();
+    inst->lastRunReport.clear();
     inst->lastFaces.clear();
     inst->loadedModelPath.clear();
 
@@ -419,6 +486,7 @@ extern "C" GAI_API int gai_load_model(gai_handle h, const wchar_t *model_path)
 
         inst->loadedModelPath = model_path;
         inst->lastFaces.clear();
+        inst->lastRunReport.clear();
         inst->lastError.clear();
         return GAI_STATUS_OK;
     }
@@ -492,9 +560,28 @@ extern "C" GAI_API int gai_run_bgra_test(gai_handle h, const unsigned char *data
 
         if (outputValues.empty())
         {
+            inst->lastRunReport = "Run outputs\n<none>";
             inst->setError("Session run returned no outputs.");
             return GAI_STATUS_RUNTIME_ERROR;
         }
+
+        std::ostringstream runReport;
+        runReport << "Run outputs";
+        for (size_t i = 0; i < outputValues.size(); ++i)
+        {
+            const std::string name = (i < inst->outputNames.size()) ? inst->outputNames[i] : std::string();
+            if (!outputValues[i].IsTensor())
+            {
+                runReport << "\noutput[" << i << "] name=" << name << " type=<non-tensor>";
+                continue;
+            }
+            auto info = outputValues[i].GetTensorTypeAndShapeInfo();
+            runReport << "\noutput[" << i << "] name=" << name
+                      << " type=" << tensorElementTypeToString(info.GetElementType())
+                      << " shape=" << shapeToString(info.GetShape())
+                      << " elements=" << info.GetElementCount();
+        }
+        inst->lastRunReport = runReport.str();
 
         std::string parseErr;
         if (!parseYunetOutput(outputValues[0], width, height, modelW, modelH, inst->lastFaces, parseErr))
@@ -573,4 +660,22 @@ extern "C" GAI_API const char *gai_get_last_error(gai_handle h)
     auto *inst = static_cast<GaiInstance *>(h);
     std::lock_guard<std::mutex> lock(inst->mutex);
     return inst->lastError.empty() ? "" : inst->lastError.c_str();
+}
+
+extern "C" GAI_API const char *gai_get_model_io_report(gai_handle h)
+{
+    if (!h)
+        return "Invalid gai handle";
+    auto *inst = static_cast<GaiInstance *>(h);
+    std::lock_guard<std::mutex> lock(inst->mutex);
+    return inst->modelIoReport.empty() ? "" : inst->modelIoReport.c_str();
+}
+
+extern "C" GAI_API const char *gai_get_last_run_report(gai_handle h)
+{
+    if (!h)
+        return "Invalid gai handle";
+    auto *inst = static_cast<GaiInstance *>(h);
+    std::lock_guard<std::mutex> lock(inst->mutex);
+    return inst->lastRunReport.empty() ? "" : inst->lastRunReport.c_str();
 }

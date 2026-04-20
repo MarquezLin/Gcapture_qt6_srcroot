@@ -54,6 +54,8 @@ GAI_API int gai_get_last_face(gai_handle h, int index, gai_face_t* out_face);
 GAI_API int gai_get_active_backend(gai_handle h);
 GAI_API int gai_is_ort_enabled(gai_handle h);
 GAI_API const char* gai_get_last_error(gai_handle h);
+GAI_API const char* gai_get_model_io_report(gai_handle h);
+GAI_API const char* gai_get_last_run_report(gai_handle h);
 
 #ifdef __cplusplus
 }
