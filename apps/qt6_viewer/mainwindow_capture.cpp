@@ -8,6 +8,53 @@
 #include <QFileInfo>
 #include <QMessageBox>
 #include <QUrl>
+namespace
+{
+QString recordInputFormatName(gcap_pixfmt_t fmt)
+{
+    return QString::fromUtf8(gcap_pixfmt_name(fmt));
+}
+
+gcap_pixfmt_t effectiveRecordingFormat(gcap_handle h, gcap_pixfmt_t fallback)
+{
+    if (!h)
+        return fallback;
+    gcap_runtime_info_t rt{};
+    if (gcap_get_runtime_info(h, &rt) == GCAP_OK && gcap_pixfmt_bit_depth(rt.negotiated.pixfmt) > 0)
+        return rt.negotiated.pixfmt;
+    return fallback;
+}
+
+QString buildRecordEncoderLabel(gcap_handle h, int backend, gcap_pixfmt_t fallbackFmt)
+{
+    gcap_recording_info_t info{};
+    if (h && gcap_get_recording_info(h, &info) == GCAP_OK && info.encoder_name[0])
+        return QString::fromUtf8(info.encoder_name);
+
+    const gcap_pixfmt_t fmt = fallbackFmt;
+    const QString inFmt = recordInputFormatName(fmt);
+    if (backend == GCAP_BACKEND_DSHOW)
+    {
+        if (fmt == GCAP_FMT_P010)
+            return QStringLiteral("FFmpeg HEVC / H.265 Main10 (input P010 10-bit, output yuv420p10le, video-only)");
+        if (fmt == GCAP_FMT_Y210)
+            return QStringLiteral("FFmpeg HEVC / H.265 Main10 (input Y210 10-bit 4:2:2, output yuv420p10le 10-bit 4:2:0, video-only)");
+        return QStringLiteral("FFmpeg H.264 / AVC (input %1, output yuv420p 8-bit, video-only)").arg(inFmt);
+    }
+    if (gcap_recording_uses_hevc_main10(fmt))
+        return QStringLiteral("Media Foundation HEVC / H.265 Encoder (Sink Writer, input %1 / 10-bit)").arg(inFmt);
+    return QStringLiteral("Media Foundation H.264 / AVC Encoder (Sink Writer, input %1 / 8-bit)").arg(inFmt);
+}
+
+QString buildRecordModeLabel(gcap_handle h, int backend)
+{
+    gcap_recording_info_t info{};
+    if (h && gcap_get_recording_info(h, &info) == GCAP_OK && info.mode_name[0])
+        return QString::fromUtf8(info.mode_name);
+    return QString::fromUtf8(gcap_recording_mode_name(backend));
+}
+}
+
 
 void MainWindow::resetRuntimeTracking()
 {
@@ -19,7 +66,7 @@ void MainWindow::resetRuntimeTracking()
     lastPacketCallbackPtsNs_ = 0;
     framePacketLogCount_ = 0;
     ++framePacketSessionId_;
-    lastPreviewPushMs_ = 0;
+    initialPreviewSizeApplied_ = false;
 }
 
 void MainWindow::clearPreviewSurface()
@@ -79,7 +126,7 @@ void MainWindow::stopRecordingSession(bool showSummary)
         if (seconds > 0.0)
             bitrateKbps = (sizeBytes * 8.0 / 1000.0) / seconds;
 
-        const double fps = (avgFps_ > 0.0)
+        const double captureFps = (avgFps_ > 0.0)
                                ? avgFps_
                                : (currentProfile_.fps_den
                                       ? static_cast<double>(currentProfile_.fps_num) / currentProfile_.fps_den
@@ -87,44 +134,66 @@ void MainWindow::stopRecordingSession(bool showSummary)
 
         const int srcW = lastFrameWidth_ > 0 ? lastFrameWidth_ : currentProfile_.width;
         const int srcH = lastFrameHeight_ > 0 ? lastFrameHeight_ : currentProfile_.height;
+        const int backend = ui->comboBackend ? ui->comboBackend->currentData().toInt() : GCAP_BACKEND_DSHOW;
+        gcap_recording_info_t sdkRecInfo{};
+        const bool hasSdkRecInfo = (h_ && gcap_get_recording_info(h_, &sdkRecInfo) == GCAP_OK);
+        gcap_recording_stats_t sdkRecStats{};
+        const bool hasSdkRecStats = (h_ && gcap_get_recording_stats(h_, &sdkRecStats) == GCAP_OK);
+        const QString modeLabel = (hasSdkRecInfo && sdkRecInfo.mode_name[0])
+                                    ? QString::fromUtf8(sdkRecInfo.mode_name)
+                                    : buildRecordModeLabel(h_, backend);
+        const QString codecLabel = recordEncoderName_.isEmpty()
+                                     ? ((hasSdkRecInfo && sdkRecInfo.encoder_name[0])
+                                           ? QString::fromUtf8(sdkRecInfo.encoder_name)
+                                           : buildRecordEncoderLabel(h_, backend, effectiveRecordingFormat(h_, currentProfile_.format)))
+                                     : recordEncoderName_;
 
-        QString codecLabel;
-        if (currentProfile_.format == GCAP_FMT_P010)
-            codecLabel = QStringLiteral("HEVC / H.265 (input P010 10-bit)");
-        else
-            codecLabel = QStringLiteral("H.264 / AVC(input NV12 8-bit)");
+        double recordOutputFps = currentProfile_.fps_den
+                                     ? static_cast<double>(currentProfile_.fps_num) / currentProfile_.fps_den
+                                     : static_cast<double>(currentProfile_.fps_num);
+        if (hasSdkRecInfo && sdkRecInfo.output_fps_num > 0 && sdkRecInfo.output_fps_den > 0)
+            recordOutputFps = static_cast<double>(sdkRecInfo.output_fps_num) / sdkRecInfo.output_fps_den;
 
-        if (!recordEncoderName_.isEmpty())
-            codecLabel = recordEncoderName_;
+        QString info = QStringLiteral(
+                           "Record done\n"
+                           "file:%1\n"
+                           "size:%2 MB\n"
+                           "Actual resolution:%3 x %4\n"
+                           "Capture FPS:%5\n"
+                           "Record output FPS:%6\n"
+                           "record mode:%7\n"
+                           "encoder:%8\n"
+                           "file avg bit rate:%9 kbps")
+                           .arg(recordPath_)
+                           .arg(QString::number(sizeBytes / (1024.0 * 1024.0), 'f', 2))
+                           .arg(srcW)
+                           .arg(srcH)
+                           .arg(QString::number(captureFps, 'f', 2))
+                           .arg(QString::number(recordOutputFps, 'f', 2))
+                           .arg(modeLabel)
+                           .arg(codecLabel)
+                           .arg(QString::number(bitrateKbps, 'f', 1));
 
-        const QString info = QStringLiteral(
-                                 "Record done\n"
-                                 "file:%1\n"
-                                 "size:%2 MB\n"
-                                 "Actual resolution:%3 x %4\n"
-                                 "Actual FPS:%5\n"
-                                 "encoder:%6\n"
-                                 "bit rate : %7 kbps")
-                                 .arg(recordPath_)
-                                 .arg(QString::number(sizeBytes / (1024.0 * 1024.0), 'f', 2))
-                                 .arg(srcW)
-                                 .arg(srcH)
-                                 .arg(QString::number(fps, 'f', 2))
-                                 .arg(codecLabel)
-                                 .arg(QString::number(bitrateKbps, 'f', 1));
+        if (hasSdkRecStats)
+        {
+            info += QStringLiteral("\nframes written:%1\nframes dropped:%2\ninput frames:%3")
+                        .arg(QString::number(static_cast<qulonglong>(sdkRecStats.frames_written)))
+                        .arg(QString::number(static_cast<qulonglong>(sdkRecStats.frames_dropped)))
+                        .arg(QString::number(static_cast<qulonglong>(sdkRecStats.input_frames)));
+        }
 
         QMessageBox::information(this, QStringLiteral("Record"), info);
 
         if (ui->statusbar)
         {
-            const QString sb = QStringLiteral("Record mode:Media Foundation (Sink Writer) | file:%1 | %2 kbps")
+            const QString sb = QStringLiteral("Record done: %1 | file:%2 | avg %3 kbps")
+                                   .arg(modeLabel)
                                    .arg(fi.fileName())
                                    .arg(QString::number(bitrateKbps, 'f', 1));
             ui->statusbar->showMessage(sb);
         }
     }
 }
-
 QString MainWindow::buildRecordingPath(const QDateTime &now) const
 {
     const QString baseDir = QCoreApplication::applicationDirPath() + QStringLiteral("/recordings");
@@ -170,6 +239,7 @@ void MainWindow::onStart()
         ui->statusbar->showMessage(QStringLiteral("Starting..."));
 
     setupPreviewWindow();
+    previewWindow_->clearFrame();
     previewWindow_->show();
     previewWindow_->raise();
     previewWindow_->activateWindow();
@@ -202,8 +272,6 @@ void MainWindow::onStart()
     gcap_set_backend(backend);
     if (ui->comboGpu)
         gcap_set_d3d_adapter(ui->comboGpu->currentData().toInt());
-
-    currentProfile_ = {};
 
     gcap_status_t st = gcap_create(&h_);
     if (st != GCAP_OK || !h_)
@@ -245,16 +313,11 @@ void MainWindow::onStart()
     gcap_preview_desc_t pv{};
     pv.hwnd = hwnd;
     pv.enable_preview = (hwnd != nullptr) ? 1 : 0;
-    if (backend == 2)
-    {
-        pv.use_fp16_pipeline = 1;
-        pv.swapchain_10bit = 1;
-    }
-    else
-    {
-        pv.use_fp16_pipeline = 1;
-        pv.swapchain_10bit = 1;
-    }
+    pv.use_fp16_pipeline = 1;
+    pv.swapchain_10bit = selectedPreviewBitDepthMode();
+    appendDebugLog(QStringLiteral("[Preview] requested bit depth: %1 mode=%2")
+                       .arg(selectedPreviewBitDepthText())
+                       .arg(pv.swapchain_10bit));
 
     st = gcap_set_preview(h_, &pv);
     if (st != GCAP_OK)
@@ -262,6 +325,28 @@ void MainWindow::onStart()
         showCaptureErrorAndClose(QStringLiteral("set preview"), st, "gcap_set_preview");
         return;
     }
+
+    const int selectedPixfmt = ui->comboPixelFormat ? ui->comboPixelFormat->currentData().toInt() : -1;
+    currentProfile_ = {};
+    currentProfile_.mode = (selectedPixfmt >= 0) ? GCAP_PROFILE_CUSTOM : GCAP_PROFILE_DEVICE_DEFAULT;
+    currentProfile_.width = 0;
+    currentProfile_.height = 0;
+    currentProfile_.fps_num = 0;
+    currentProfile_.fps_den = 0;
+    // Keep format enum valid across all backends; Auto is expressed by mode, not by an invalid format value.
+    currentProfile_.format = static_cast<gcap_pixfmt_t>((selectedPixfmt >= 0) ? selectedPixfmt : GCAP_FMT_NV12);
+
+    st = gcap_set_profile(h_, &currentProfile_);
+    if (st != GCAP_OK)
+    {
+        showCaptureErrorAndClose(QStringLiteral("set profile"), st, "gcap_set_profile");
+        return;
+    }
+
+    const QString prefText = ui->comboPixelFormat ? ui->comboPixelFormat->currentText() : QStringLiteral("Format: Auto");
+    appendDebugLog(QStringLiteral("[Start] user negotiation preference=%1 profile.format=%2")
+                       .arg(prefText)
+                       .arg(static_cast<int>(currentProfile_.format)));
 
     st = gcap_open2(h_, deviceIndex_);
     if (st != GCAP_OK)
@@ -393,16 +478,17 @@ void MainWindow::onRecord()
     recordStartTime_ = now;
     recordPath_ = fullPath;
 
-    if (currentProfile_.format == GCAP_FMT_P010)
-        recordEncoderName_ = QStringLiteral("Media Foundation HEVC / H.265 Encoder(Sink Writer, P010 10-bit)");
-    else
-        recordEncoderName_ = QStringLiteral("Media Foundation H.264 / AVC Encoder(Sink Writer, NV12 8-bit)");
+    const int backend = ui->comboBackend ? ui->comboBackend->currentData().toInt() : GCAP_BACKEND_DSHOW;
+    const gcap_pixfmt_t recFmt = effectiveRecordingFormat(h_, currentProfile_.format);
+    const QString modeLabel = buildRecordModeLabel(h_, backend);
+    recordEncoderName_ = buildRecordEncoderLabel(h_, backend, recFmt);
 
     if (ui->statusbar)
     {
         const int srcW = lastFrameWidth_ > 0 ? lastFrameWidth_ : currentProfile_.width;
         const int srcH = lastFrameHeight_ > 0 ? lastFrameHeight_ : currentProfile_.height;
-        const QString sb = QStringLiteral("Record mode : Media Foundation (Sink Writer) | Encord : %1 | %2 x %3")
+        const QString sb = QStringLiteral("Record mode: %1 | Encoder: %2 | %3 x %4")
+                               .arg(modeLabel)
                                .arg(recordEncoderName_)
                                .arg(srcW)
                                .arg(srcH);

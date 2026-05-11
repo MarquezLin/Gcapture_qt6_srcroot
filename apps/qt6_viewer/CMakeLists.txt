@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(qt6_viewer VERSION 0.1 LANGUAGES CXX)
+if (NOT DEFINED QT6_VIEWER_VERSION)
+  set(QT6_VIEWER_VERSION "1.0.0" CACHE STRING "Qt viewer application version")
+endif()
+
+project(qt6_viewer VERSION ${QT6_VIEWER_VERSION} LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -73,6 +77,10 @@ target_include_directories(qt6_viewer PRIVATE
   ${CMAKE_SOURCE_DIR}/sdk/gcapture/include
 )
 
+target_compile_definitions(qt6_viewer PRIVATE
+  QT6_VIEWER_VERSION="${QT6_VIEWER_VERSION}"
+)
+
 # CaptureSDK (Windows only): header-only include + copy DLL next to exe
 if (WIN32)
   target_include_directories(qt6_viewer PRIVATE
@@ -86,7 +94,7 @@ target_link_libraries(qt6_viewer PRIVATE
   Qt${QT_VERSION_MAJOR}::Widgets
   gcapture
   gdisplay
-  dxgi d3d11 d3dcompiler windowscodecs
+  dxgi d3d11 d3dcompiler
 )
 
 # ---- NVAPI: shared root variable from top-level ----
@@ -132,6 +140,21 @@ if (WIN32)
     )
   else()
     message(WARNING "CaptureSDK.dll not found: ${CAPTURESDK_DLL} (skip copy)")
+  endif()
+endif()
+
+# Copy FFmpeg runtime DLLs next to qt6_viewer.exe (Windows)
+# FFmpeg itself is kept under srcroot/third_party/ffmpeg, but this patch zip does not include third_party.
+if (WIN32)
+  set(FFMPEG_BIN_DIR "${CMAKE_SOURCE_DIR}/third_party/ffmpeg/bin")
+  if (EXISTS "${FFMPEG_BIN_DIR}")
+    add_custom_command(TARGET qt6_viewer POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${FFMPEG_BIN_DIR}"
+        $<TARGET_FILE_DIR:qt6_viewer>
+    )
+  else()
+    message(WARNING "FFmpeg bin directory not found: ${FFMPEG_BIN_DIR} (skip copy)")
   endif()
 endif()
 

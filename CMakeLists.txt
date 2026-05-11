@@ -1,9 +1,12 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(win_capture_sdk LANGUAGES CXX)
+project(win_capture_sdk VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+set(GCAPTURE_SDK_VERSION "1.0.0" CACHE STRING "gcapture SDK version")
+set(QT6_VIEWER_VERSION "1.0.0" CACHE STRING "Qt viewer application version")
 
 # Qt auto tools (moc/uic/rcc) - safe to enable globally
 set(CMAKE_AUTOMOC ON)
@@ -12,6 +15,12 @@ set(CMAKE_AUTORCC ON)
 
 # ---- NVAPI root: shared by all targets ----
 set(NVAPI_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvapi")
+# ---- FFmpeg root: shared by gcapture / viewer ----
+# Expected layout:
+#   third_party/ffmpeg/include
+#   third_party/ffmpeg/lib
+#   third_party/ffmpeg/bin
+set(FFMPEG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg" CACHE PATH "FFmpeg root directory")
 
 # Output folders (keep build tree tidy)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")

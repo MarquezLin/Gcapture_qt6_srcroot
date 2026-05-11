@@ -29,6 +29,8 @@
 #include <string>
 using Microsoft::WRL::ComPtr;
 
+int winmf_enum_supported_pixel_formats_by_index(int devIndex, gcap_pixfmt_t *outFormats, int maxFormats);
+
 class WinMFProvider : public ICaptureProvider
 {
 public:
@@ -77,8 +79,13 @@ public:
     bool getSignalStatus(gcap_signal_status_t &out) override;
     bool getRuntimeInfo(gcap_runtime_info_t &out) override;
     bool setProcessing(const gcap_processing_opts_t &opts) override;
+    bool getProcAmp(gcap_procamp_t &out) override;
+    bool getProcAmpCaps(gcap_procamp_caps_t &out) override;
     bool setProcAmp(const gcap_procamp_t &p) override;
+    bool resetProcAmp() override;
     bool setPreview(const gcap_preview_desc_t &desc) override;
+    bool exportPreviewSceneRgb10(const char *basePathUtf8, int rawFlags, bool exportTiff, bool exportStats, bool exportGigabyteRaw) override;
+    bool getRecordingStats(gcap_recording_stats_t &out) override;
 
     bool isUsingGpu() const { return use_dxgi_ && !cpu_path_; }
 

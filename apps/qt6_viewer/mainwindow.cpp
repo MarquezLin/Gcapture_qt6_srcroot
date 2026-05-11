@@ -11,6 +11,7 @@
 #include <QWindow>
 #include <QScreen>
 #include <QGuiApplication>
+#include <QCoreApplication>
 #include <QDir>
 #include "display_info.h"
 #include <QDialog>
@@ -19,12 +20,15 @@
 #include <QDesktopServices>
 #include <QUrl>
 #include <vector>
+#include <set>
+#include <QSignalBlocker>
 #include "edid_reader.h"
 #include "tiffanalysisdialog.h"
 #include "tiff_analyzer.h"
 #include "ai/ai_module_loader.h"
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFile>
 #ifdef _WIN32
 #include <dxgi1_2.h>
 #include <wrl.h>
@@ -33,63 +37,57 @@ using Microsoft::WRL::ComPtr;
 
 static MainWindow *g_mainWindow = nullptr;
 
+#ifndef QT6_VIEWER_VERSION
+#define QT6_VIEWER_VERSION "1.0.0"
+#endif
+
+static void sdkLogCallback(gcap_log_level_t level, const char *message_utf8, void *user)
+{
+    Q_UNUSED(user);
+    const QString prefix = [level]() -> QString {
+        switch (level)
+        {
+        case GCAP_LOG_TRACE: return QStringLiteral("[SDK][TRACE]");
+        case GCAP_LOG_DEBUG: return QStringLiteral("[SDK][DEBUG]");
+        case GCAP_LOG_INFO:  return QStringLiteral("[SDK][INFO]");
+        case GCAP_LOG_WARN:  return QStringLiteral("[SDK][WARN]");
+        case GCAP_LOG_ERROR: return QStringLiteral("[SDK][ERROR]");
+        default:             return QStringLiteral("[SDK]");
+        }
+    }();
+    QString msg = QString::fromUtf8(message_utf8 ? message_utf8 : "").trimmed();
+    if (msg.isEmpty())
+        return;
+    const QString line = prefix + QLatin1Char(' ') + msg;
+    if (level >= GCAP_LOG_WARN)
+        qWarning().noquote() << line;
+    else
+        qInfo().noquote() << line;
+    if (g_mainWindow)
+    {
+        QMetaObject::invokeMethod(
+            g_mainWindow,
+            "appendDebugLog",
+            Qt::QueuedConnection,
+            Q_ARG(QString, line));
+    }
+}
+
 namespace
 {
-    static inline uint8_t clampByteLocal(int v)
-    {
-        if (v < 0)
-            return 0;
-        if (v > 255)
-            return 255;
-        return static_cast<uint8_t>(v);
-    }
-
-    static inline uint16_t normalizeY210WordLocal(uint16_t v)
-    {
-        const uint16_t low10 = static_cast<uint16_t>(v & 0x03FFu);
-        const uint16_t high10 = static_cast<uint16_t>((v >> 6) & 0x03FFu);
-        if (low10 != 0)
-            return low10;
-        return high10;
-    }
-
-    static inline void yuvToRgbLocal(int y, int u, int v, uint8_t &b, uint8_t &g, uint8_t &r)
-    {
-        const int c = y - 16;
-        const int d = u - 128;
-        const int e = v - 128;
-        const int rr = (298 * c + 409 * e + 128) >> 8;
-        const int gg = (298 * c - 100 * d - 208 * e + 128) >> 8;
-        const int bb = (298 * c + 516 * d + 128) >> 8;
-        r = clampByteLocal(rr);
-        g = clampByteLocal(gg);
-        b = clampByteLocal(bb);
-    }
-
     static const char *packetFmtName(int fmt)
     {
-        switch (fmt)
-        {
-        case GCAP_FMT_NV12:
-            return "NV12";
-        case GCAP_FMT_P010:
-            return "P010";
-        case GCAP_FMT_YUY2:
-            return "YUY2";
-        case GCAP_FMT_Y210:
-            return "Y210";
-        case GCAP_FMT_ARGB:
-            return "ARGB";
-        default:
-            return "UNKNOWN";
-        }
+        return gcap_pixfmt_name(static_cast<gcap_pixfmt_t>(fmt));
     }
 
     static QString formatVideoCapDisplay(const gcap_video_cap_t &cap)
     {
         const double fps = (cap.fps_den > 0) ? (double(cap.fps_num) / double(cap.fps_den)) : 0.0;
+        const QString nativeName = cap.subtype_name[0]
+                                       ? QString::fromUtf8(cap.subtype_name)
+                                       : QString::fromLatin1(packetFmtName(cap.pixfmt));
         QString text = QStringLiteral("%1 %2x%3")
-                           .arg(QString::fromLatin1(packetFmtName(cap.pixfmt)))
+                           .arg(nativeName)
                            .arg(cap.width)
                            .arg(cap.height);
         if (fps > 0.0)
@@ -97,6 +95,43 @@ namespace
         if (cap.bit_depth > 0)
             text += QStringLiteral(" (%1-bit)").arg(cap.bit_depth);
         return text;
+    }
+
+    static QString pixelFormatComboLabel(gcap_pixfmt_t fmt)
+    {
+        if (gcap_pixfmt_bit_depth(fmt) <= 0)
+            return QString();
+        return QStringLiteral("Format: %1").arg(QString::fromUtf8(gcap_pixfmt_name(fmt)));
+    }
+
+    static std::vector<gcap_pixfmt_t> enumerateSupportedPixelFormats(int backend, int deviceIndex)
+    {
+        std::vector<gcap_pixfmt_t> result;
+        const int fmtCount = gcap_enum_supported_pixel_formats(backend, deviceIndex, nullptr, 0);
+        if (fmtCount <= 0)
+            return result;
+
+        std::vector<gcap_pixfmt_t> formats(static_cast<size_t>(fmtCount));
+        const int written = gcap_enum_supported_pixel_formats(backend, deviceIndex, formats.data(), static_cast<int>(formats.size()));
+        std::set<int> seen;
+        for (int i = 0; i < written; ++i)
+        {
+            const auto fmt = formats[static_cast<size_t>(i)];
+            switch (fmt)
+            {
+            case GCAP_FMT_NV12:
+            case GCAP_FMT_YUY2:
+            case GCAP_FMT_Y210:
+            case GCAP_FMT_P010:
+            case GCAP_FMT_ARGB:
+                if (seen.insert(static_cast<int>(fmt)).second)
+                    result.push_back(fmt);
+                break;
+            default:
+                break;
+            }
+        }
+        return result;
     }
 
     static QString formatPropertyPageDisplay(const gcap_property_page_t &page)
@@ -135,96 +170,168 @@ namespace
         if (pkt.width <= 0 || pkt.height <= 0 || pkt.plane_count <= 0 || !pkt.data[0])
             return {};
 
-        if (pkt.format == GCAP_FMT_ARGB)
-        {
-            QImage img(reinterpret_cast<const uchar *>(pkt.data[0]), pkt.width, pkt.height, pkt.stride[0], QImage::Format_ARGB32);
-            return img.copy();
-        }
-
         QImage img(pkt.width, pkt.height, QImage::Format_ARGB32);
         if (img.isNull())
             return {};
 
-        if (pkt.format == GCAP_FMT_NV12 && pkt.plane_count >= 2 && pkt.data[1])
+        const gcap_status_t st = gcap_frame_to_bgra8(&pkt, img.bits(), img.bytesPerLine());
+        if (st != GCAP_OK)
+            return {};
+        return img;
+    }
+
+    struct GigabyteRawLoadResult
+    {
+        QImage image;
+        QString format;
+        int sourceBitDepth = 0;
+        QString error;
+    };
+
+    static bool parseGigabyteRawHeader(const QByteArray &header,
+                                       int &width,
+                                       int &height,
+                                       QString &format,
+                                       int &sourceBitDepth,
+                                       QString &error)
+    {
+        const int nul = header.indexOf('\0');
+        const QByteArray textBytes = nul >= 0 ? header.left(nul) : header;
+        const QStringList lines = QString::fromLatin1(textBytes)
+                                      .replace(QLatin1Char('\r'), QLatin1Char('\n'))
+                                      .split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        if (lines.isEmpty() || lines.first().trimmed() != QStringLiteral("GIGABYTE_RAW"))
         {
-            const uint8_t *yPlane = reinterpret_cast<const uint8_t *>(pkt.data[0]);
-            const uint8_t *uvPlane = reinterpret_cast<const uint8_t *>(pkt.data[1]);
-            const int yStride = pkt.stride[0] > 0 ? pkt.stride[0] : pkt.width;
-            const int uvStride = pkt.stride[1] > 0 ? pkt.stride[1] : pkt.width;
-            for (int y = 0; y < pkt.height; ++y)
-            {
-                const uint8_t *yRow = yPlane + static_cast<size_t>(y) * yStride;
-                const uint8_t *uvRow = uvPlane + static_cast<size_t>(y / 2) * uvStride;
-                QRgb *dst = reinterpret_cast<QRgb *>(img.scanLine(y));
-                for (int x = 0; x < pkt.width; ++x)
-                {
-                    const int Y = yRow[x];
-                    const int U = uvRow[(x & ~1) + 0];
-                    const int V = uvRow[(x & ~1) + 1];
-                    uint8_t b = 0, g = 0, r = 0;
-                    yuvToRgbLocal(Y, U, V, b, g, r);
-                    dst[x] = qRgba(r, g, b, 255);
-                }
-            }
-            return img;
+            error = QStringLiteral("Not a GIGABYTE_RAW file.");
+            return false;
         }
 
-        if (pkt.format == GCAP_FMT_YUY2)
+        int headerSize = 0;
+        for (int i = 1; i < lines.size(); ++i)
         {
-            const uint8_t *src = reinterpret_cast<const uint8_t *>(pkt.data[0]);
-            const int srcStride = pkt.stride[0] > 0 ? pkt.stride[0] : (pkt.width * 2);
-            for (int y = 0; y < pkt.height; ++y)
-            {
-                const uint8_t *srcRow = src + static_cast<size_t>(y) * srcStride;
-                QRgb *dst = reinterpret_cast<QRgb *>(img.scanLine(y));
-                for (int x = 0; x < pkt.width; x += 2)
-                {
-                    const uint8_t y0 = srcRow[x * 2 + 0];
-                    const uint8_t u = srcRow[x * 2 + 1];
-                    const uint8_t y1 = srcRow[x * 2 + 2];
-                    const uint8_t v = srcRow[x * 2 + 3];
-                    uint8_t b = 0, g = 0, r = 0;
-                    yuvToRgbLocal(y0, u, v, b, g, r);
-                    dst[x] = qRgba(r, g, b, 255);
-                    if (x + 1 < pkt.width)
-                    {
-                        yuvToRgbLocal(y1, u, v, b, g, r);
-                        dst[x + 1] = qRgba(r, g, b, 255);
-                    }
-                }
-            }
-            return img;
+            const QString line = lines.at(i).trimmed();
+            const int eq = line.indexOf(QLatin1Char('='));
+            if (eq <= 0)
+                continue;
+            const QString key = line.left(eq).trimmed();
+            const QString value = line.mid(eq + 1).trimmed();
+            if (key == QStringLiteral("header_size"))
+                headerSize = value.toInt();
+            else if (key == QStringLiteral("Width"))
+                width = value.toInt();
+            else if (key == QStringLiteral("Height"))
+                height = value.toInt();
+            else if (key == QStringLiteral("Format"))
+                format = value;
+            else if (key == QStringLiteral("SourceBitDepth"))
+                sourceBitDepth = value.toInt();
         }
 
-        if (pkt.format == GCAP_FMT_Y210)
+        if (headerSize != GCAP_GIGABYTE_RAW_HEADER_SIZE)
         {
-            const uint16_t *src = reinterpret_cast<const uint16_t *>(pkt.data[0]);
-            const int srcStride = pkt.stride[0] > 0 ? pkt.stride[0] : (pkt.width * 4);
-            for (int y = 0; y < pkt.height; ++y)
-            {
-                const uint16_t *srcRow = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(src) + static_cast<size_t>(y) * static_cast<size_t>(srcStride));
-                QRgb *dst = reinterpret_cast<QRgb *>(img.scanLine(y));
-                for (int x = 0; x < pkt.width; x += 2)
-                {
-                    const int base = x * 2;
-                    const int Y0 = (int(normalizeY210WordLocal(srcRow[base + 0])) * 255 + 511) / 1023;
-                    const int U = (int(normalizeY210WordLocal(srcRow[base + 1])) * 255 + 511) / 1023;
-                    const int Y1 = (x + 1 < pkt.width) ? ((int(normalizeY210WordLocal(srcRow[base + 2])) * 255 + 511) / 1023) : Y0;
-                    const int V = (x + 1 < pkt.width) ? ((int(normalizeY210WordLocal(srcRow[base + 3])) * 255 + 511) / 1023) : U;
-                    uint8_t b = 0, g = 0, r = 0;
-                    yuvToRgbLocal(Y0, U, V, b, g, r);
-                    dst[x] = qRgba(r, g, b, 255);
-                    if (x + 1 < pkt.width)
-                    {
-                        yuvToRgbLocal(Y1, U, V, b, g, r);
-                        dst[x + 1] = qRgba(r, g, b, 255);
-                    }
-                }
-            }
-            return img;
+            error = QStringLiteral("Unsupported GIGABYTE RAW header size: %1").arg(headerSize);
+            return false;
+        }
+        if (width <= 0 || height <= 0 || format.isEmpty())
+        {
+            error = QStringLiteral("Invalid GIGABYTE RAW metadata.");
+            return false;
+        }
+        return true;
+    }
+
+    static GigabyteRawLoadResult loadGigabyteRawImage(const QString &path)
+    {
+        GigabyteRawLoadResult result;
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly))
+        {
+            result.error = QStringLiteral("Failed to open file.");
+            return result;
         }
 
-        return {};
+        const QByteArray header = f.read(GCAP_GIGABYTE_RAW_HEADER_SIZE);
+        if (header.size() != GCAP_GIGABYTE_RAW_HEADER_SIZE)
+        {
+            result.error = QStringLiteral("File is too small for a GIGABYTE RAW header.");
+            return result;
+        }
+
+        int width = 0;
+        int height = 0;
+        QString format;
+        int sourceBitDepth = 0;
+        QString error;
+        if (!parseGigabyteRawHeader(header, width, height, format, sourceBitDepth, error))
+        {
+            result.error = error;
+            return result;
+        }
+
+        const qint64 pixelCount = qint64(width) * qint64(height);
+        const qint64 expected = pixelCount * 4;
+        if (pixelCount <= 0 || expected <= 0)
+        {
+            result.error = QStringLiteral("Invalid image dimensions.");
+            return result;
+        }
+
+        const QByteArray payload = f.read(expected);
+        if (payload.size() != expected)
+        {
+            result.error = QStringLiteral("%1 payload is incomplete.").arg(format);
+            return result;
+        }
+
+        if (format == QStringLiteral("BGRA8"))
+        {
+            const QImage wrapped(reinterpret_cast<const uchar *>(payload.constData()),
+                                 width,
+                                 height,
+                                 width * 4,
+                                 QImage::Format_ARGB32);
+            result.image = wrapped.copy();
+        }
+        else if (format == QStringLiteral("ABGR2101010"))
+        {
+            QImage img(width, height, QImage::Format_ARGB32);
+            if (img.isNull())
+            {
+                result.error = QStringLiteral("Failed to allocate image.");
+                return result;
+            }
+
+            const uchar *src = reinterpret_cast<const uchar *>(payload.constData());
+            for (int y = 0; y < height; ++y)
+            {
+                QRgb *dst = reinterpret_cast<QRgb *>(img.scanLine(y));
+                for (int x = 0; x < width; ++x)
+                {
+                    const qint64 i = (qint64(y) * qint64(width) + qint64(x)) * 4;
+                    const quint32 p = quint32(src[i + 0]) |
+                                      (quint32(src[i + 1]) << 8) |
+                                      (quint32(src[i + 2]) << 16) |
+                                      (quint32(src[i + 3]) << 24);
+                    const quint32 r10 = (p >> 0) & 0x3FFu;
+                    const quint32 g10 = (p >> 10) & 0x3FFu;
+                    const quint32 b10 = (p >> 20) & 0x3FFu;
+                    dst[x] = qRgba(int((r10 * 255u + 511u) / 1023u),
+                                   int((g10 * 255u + 511u) / 1023u),
+                                   int((b10 * 255u + 511u) / 1023u),
+                                   255);
+                }
+            }
+            result.image = img;
+        }
+        else
+        {
+            result.error = QStringLiteral("Unsupported GIGABYTE RAW format: %1").arg(format);
+            return result;
+        }
+
+        result.format = format;
+        result.sourceBitDepth = sourceBitDepth;
+        return result;
     }
 }
 
@@ -232,16 +339,19 @@ MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent), ui(new Ui::MainWindow)
 {
     ui->setupUi(this);
+    setWindowTitle(QStringLiteral("Gigabyte v%1").arg(QString::fromLatin1(QT6_VIEWER_VERSION)));
 
     setupRuntimeStatusTimer();
     setupDebugDock();
     setupProcAmpAction();
     setupBackendControls();
+    setupPreviewBitDepthControls();
     initializeDeviceList();
     initializeGpuList();
     setupConnections();
 
     g_mainWindow = this;
+    gcap_set_log_callback(sdkLogCallback, this);
     logStartupInfo();
     initializeAiModule();
 }
@@ -416,15 +526,24 @@ void MainWindow::runAiSmokeTest(const QString &imagePath)
 MainWindow::~MainWindow()
 {
     if (g_mainWindow == this)
+    {
+        gcap_set_log_callback(nullptr, nullptr);
         g_mainWindow = nullptr;
+    }
     aiModule_.reset();
     delete tiffAnalysisDlg_;
+    delete rawPreviewWindow_;
     delete previewWindow_;
     delete ui;
 }
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    if (rawPreviewWindow_)
+    {
+        rawPreviewWindow_->close();
+    }
+
     if (previewWindow_)
     {
         previewWindow_->close();
@@ -537,7 +656,10 @@ void MainWindow::updateRuntimeStatusUi()
     const QString source = QString::fromUtf8(rt.frame_source);
 
     QString negotiatedFmt;
-    if (rt.negotiated_desc[0])
+    const QString backendLower = QString::fromUtf8(rt.backend_name).toLower();
+    if (backendLower.contains(QStringLiteral("dshow")) && rt.source_format[0])
+        negotiatedFmt = QString::fromUtf8(rt.source_format);
+    else if (rt.negotiated_desc[0])
         negotiatedFmt = QString::fromUtf8(rt.negotiated_desc);
     else if (rt.source_format[0])
         negotiatedFmt = QString::fromUtf8(rt.source_format);
@@ -749,9 +871,30 @@ void MainWindow::setupProcAmpAction()
                             });
                 }
 
-                const int backend = ui->comboBackend ? ui->comboBackend->currentData().toInt() : 1;
                 usePacketCallback_ = false;
-                const bool supported = (backend == 0 || backend == 1 || backend == 3);
+
+                bool supported = false;
+                if (h_)
+                {
+                    gcap_procamp_caps_t caps{};
+                    if (gcap_get_procamp_caps(h_, &caps) == GCAP_OK)
+                    {
+                        procampDlg_->setCaps(caps);
+                        supported = true;
+
+                        gcap_procamp_t current{};
+                        if (gcap_get_procamp(h_, &current) == GCAP_OK)
+                            m_currentProcAmp = current;
+                    }
+                }
+                else
+                {
+                    // No active SDK handle yet. Keep the dialog usable for pre-start values;
+                    // the values are applied in startCapture() after gcap_open().
+                    const int backend = ui->comboBackend ? ui->comboBackend->currentData().toInt() : 1;
+                    supported = (backend == 0 || backend == 1 || backend == 3);
+                }
+
                 procampDlg_->setControlsEnabled(supported);
                 procampDlg_->setValues(m_currentProcAmp);
                 procampDlg_->show();
@@ -764,9 +907,11 @@ void MainWindow::setupBackendControls()
     if (!ui->comboBackend)
         return;
 
+    const QSignalBlocker blocker(ui->comboBackend);
+    ui->comboBackend->clear();
+    ui->comboBackend->addItem("DirectShow", 2);
     ui->comboBackend->addItem("WinMF GPU", 1);
     ui->comboBackend->addItem("WinMF CPU", 0);
-    ui->comboBackend->addItem("DirectShow", 2);
 
 #ifdef _WIN32
     ui->comboBackend->addItem("CaptureSDK", 100);
@@ -774,22 +919,165 @@ void MainWindow::setupBackendControls()
     connect(capSdk_, &CaptureSdkSource::frameReady, this, &MainWindow::onFrameArrived, Qt::QueuedConnection);
     connect(capSdk_, &CaptureSdkSource::errorOccurred, this, [this](const QString &m)
             { MainWindow::postLog(QStringLiteral("[CaptureSDK] %1").arg(m), true); });
-
-    if (ui->comboDevice)
-    {
-        connect(ui->comboBackend, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int)
-                {
-                    const int backend = ui->comboBackend->currentData().toInt();
-                    const bool isCapSdk = (backend == 100);
-                    ui->comboDevice->setEnabled(!isCapSdk); });
-    }
 #endif
+
+    const int dsIndex = ui->comboBackend->findData(2);
+    ui->comboBackend->setCurrentIndex(dsIndex >= 0 ? dsIndex : 0);
+
+    refreshPixelFormatOptions(false);
+}
+
+void MainWindow::setupPreviewBitDepthControls()
+{
+    if (!ui->comboPreviewBitDepth)
+        return;
+
+    const QSignalBlocker blocker(ui->comboPreviewBitDepth);
+    ui->comboPreviewBitDepth->clear();
+    ui->comboPreviewBitDepth->addItem(QStringLiteral("Preview: Auto"), GCAP_PREVIEW_BITDEPTH_AUTO);
+    ui->comboPreviewBitDepth->addItem(QStringLiteral("Preview: 10-bit"), GCAP_PREVIEW_BITDEPTH_10BIT);
+    ui->comboPreviewBitDepth->addItem(QStringLiteral("Preview: 8-bit"), GCAP_PREVIEW_BITDEPTH_8BIT);
+    ui->comboPreviewBitDepth->setCurrentIndex(0);
+}
+
+int MainWindow::selectedPreviewBitDepthMode() const
+{
+    if (!ui->comboPreviewBitDepth)
+        return GCAP_PREVIEW_BITDEPTH_AUTO;
+
+    const int mode = ui->comboPreviewBitDepth->currentData().toInt();
+    if (mode == GCAP_PREVIEW_BITDEPTH_8BIT ||
+        mode == GCAP_PREVIEW_BITDEPTH_10BIT ||
+        mode == GCAP_PREVIEW_BITDEPTH_AUTO)
+    {
+        return mode;
+    }
+    return GCAP_PREVIEW_BITDEPTH_AUTO;
+}
+
+QString MainWindow::selectedPreviewBitDepthText() const
+{
+    if (!ui->comboPreviewBitDepth)
+        return QStringLiteral("Preview: Auto");
+    return ui->comboPreviewBitDepth->currentText();
+}
+
+void MainWindow::applyPreviewSettingsToActiveSession()
+{
+    if (!h_)
+        return;
+
+    void *hwnd = previewWindow_ ? previewWindow_->previewHwnd() : nullptr;
+
+    gcap_preview_desc_t pv{};
+    pv.hwnd = hwnd;
+    pv.enable_preview = (hwnd != nullptr) ? 1 : 0;
+    pv.use_fp16_pipeline = 1;
+    pv.swapchain_10bit = selectedPreviewBitDepthMode();
+
+    const gcap_status_t st = gcap_set_preview(h_, &pv);
+    if (st != GCAP_OK)
+    {
+        MainWindow::postLog(QStringLiteral("[Preview] apply bit depth failed: mode=%1 status=%2")
+                                .arg(pv.swapchain_10bit)
+                                .arg(int(st)),
+                            true);
+        return;
+    }
+
+    MainWindow::postLog(QStringLiteral("[Preview] requested %1 mode=%2; swapchain will be recreated on next frame")
+                            .arg(selectedPreviewBitDepthText())
+                            .arg(pv.swapchain_10bit));
+    updateRuntimeStatusUi();
+}
+
+void MainWindow::notifyPixelFormatEnumerationFailure(int backend)
+{
+    if (!ui->comboBackend)
+        return;
+
+    QString title = QStringLiteral("Pixel Format");
+    QString message;
+    bool showDialog = true;
+    switch (backend)
+    {
+    case GCAP_BACKEND_DSHOW:
+        message = QStringLiteral("DirectShow format enumeration failed; keeping Format: Auto.");
+        showDialog = false;
+        break;
+    case GCAP_BACKEND_WINMF_CPU:
+    case GCAP_BACKEND_WINMF_GPU:
+        message = QStringLiteral("This device may not support Media Foundation. Please use DirectShow instead.");
+        break;
+    default:
+        return;
+    }
+
+    const QString warningKey = QStringLiteral("%1:%2").arg(deviceIndex_).arg(backend);
+    if (lastPixelFormatWarningKey_ == warningKey)
+        return;
+
+    lastPixelFormatWarningKey_ = warningKey;
+    if (showDialog)
+    {
+        QMessageBox::warning(this, title, message);
+    }
+    else
+    {
+        MainWindow::postLog(QStringLiteral("[PixelFormat] %1").arg(message), true);
+        if (ui->statusbar)
+            ui->statusbar->showMessage(message, 6000);
+    }
+}
+
+void MainWindow::refreshPixelFormatOptions(bool showFailurePrompt)
+{
+    if (!ui->comboPixelFormat)
+        return;
+
+    const QSignalBlocker blocker(ui->comboPixelFormat);
+    const int previousData = ui->comboPixelFormat->currentData().toInt();
+
+    ui->comboPixelFormat->clear();
+    ui->comboPixelFormat->addItem(QStringLiteral("Format: Auto"), -1);
+
+    const int backend = ui->comboBackend ? ui->comboBackend->currentData().toInt() : GCAP_BACKEND_DSHOW;
+    const auto supported = (deviceIndex_ >= 0)
+                               ? enumerateSupportedPixelFormats(backend, deviceIndex_)
+                               : std::vector<gcap_pixfmt_t>{};
+    for (const auto fmt : supported)
+    {
+        const QString label = pixelFormatComboLabel(fmt);
+        if (!label.isEmpty())
+            ui->comboPixelFormat->addItem(label, static_cast<int>(fmt));
+    }
+
+    if (!supported.empty())
+        lastPixelFormatWarningKey_.clear();
+    else if (showFailurePrompt && deviceIndex_ >= 0)
+        notifyPixelFormatEnumerationFailure(backend);
+
+    int restoreIndex = ui->comboPixelFormat->findData(previousData);
+    if (restoreIndex < 0)
+        restoreIndex = 0;
+    ui->comboPixelFormat->setCurrentIndex(restoreIndex);
 }
 
 void MainWindow::initializeDeviceList()
 {
     if (!ui->comboDevice)
         return;
+
+    const int backend = ui->comboBackend ? ui->comboBackend->currentData().toInt() : GCAP_BACKEND_DSHOW;
+    const QString previousDeviceName = ui->comboDevice->currentText();
+
+    // gcap_enumerate() uses CaptureManager's currently selected backend.
+    // Keep the SDK backend in sync with the UI before rebuilding the device list,
+    // otherwise WinMF and DirectShow indexes can be mixed up.
+    gcap_set_backend(backend);
+
+    const QSignalBlocker blocker(ui->comboDevice);
+    ui->comboDevice->clear();
 
     gcap_device_info_t list[16];
     int n = 0;
@@ -799,11 +1087,32 @@ void MainWindow::initializeDeviceList()
             ui->comboDevice->addItem(QString::fromUtf8(list[i].name), i);
     }
 
-    if (ui->comboDevice->count() > 0)
+    int restoreIndex = -1;
+    if (!previousDeviceName.isEmpty())
+        restoreIndex = ui->comboDevice->findText(previousDeviceName);
+    if (restoreIndex < 0 && ui->comboDevice->count() > 0)
+        restoreIndex = 0;
+
+    if (restoreIndex >= 0)
     {
-        ui->comboDevice->setCurrentIndex(0);
-        deviceIndex_ = ui->comboDevice->itemData(0).toInt();
+        ui->comboDevice->setCurrentIndex(restoreIndex);
+        deviceIndex_ = ui->comboDevice->itemData(restoreIndex).toInt();
     }
+    else
+    {
+        deviceIndex_ = -1;
+    }
+
+    invalidateDeviceCapabilityCache();
+    lastPixelFormatWarningKey_.clear();
+
+    MainWindow::postLog(QStringLiteral("[DeviceList] backend=%1 devices=%2 selectedIndex=%3 selectedName=%4")
+                            .arg(backend)
+                            .arg(ui->comboDevice->count())
+                            .arg(deviceIndex_)
+                            .arg(ui->comboDevice->currentText()));
+
+    refreshPixelFormatOptions(true);
 }
 
 void MainWindow::initializeGpuList()
@@ -862,14 +1171,61 @@ void MainWindow::setupConnections()
         connect(ui->comboDevice, QOverload<int>::of(&QComboBox::currentIndexChanged),
                 this, [this](int idx)
                 {
-                    deviceIndex_ = ui->comboDevice->itemData(idx).toInt();
+                    if (idx < 0)
+                    {
+                        deviceIndex_ = -1;
+                        invalidateDeviceCapabilityCache();
+                        refreshPixelFormatOptions(false);
+                        return;
+                    }
+
+                    bool ok = false;
+                    const int selectedDeviceIndex = ui->comboDevice->itemData(idx).toInt(&ok);
+                    deviceIndex_ = ok ? selectedDeviceIndex : -1;
                     invalidateDeviceCapabilityCache();
+                    refreshPixelFormatOptions(true);
                     refreshCaptureInfoFromSdkAndRuntime(false);
                     if (infoDlg_ && infoDlg_->isVisible())
                     {
                         infoDlg_->setInfoText(lastInfoText_);
                         infoDlg_->setPropertyPages(captureInfo_.propertyPages);
                     } });
+    }
+
+    if (ui->comboBackend)
+    {
+        connect(ui->comboBackend, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, [this](int)
+                {
+                    const int backend = ui->comboBackend->currentData().toInt();
+                    const bool isCapSdk = (backend == 100);
+                    if (ui->comboDevice)
+                        ui->comboDevice->setEnabled(!isCapSdk);
+
+                    // Re-enumerate devices when backend changes. Device index is only
+                    // meaningful within the backend that produced the list.
+                    if (!isCapSdk)
+                    {
+                        initializeDeviceList();
+                        refreshCaptureInfoFromSdkAndRuntime(false);
+                        if (infoDlg_ && infoDlg_->isVisible())
+                        {
+                            infoDlg_->setInfoText(lastInfoText_);
+                            infoDlg_->setPropertyPages(captureInfo_.propertyPages);
+                        }
+                    }
+                    else
+                    {
+                        invalidateDeviceCapabilityCache();
+                        refreshPixelFormatOptions(true);
+                    } });
+    }
+
+    if (ui->comboPreviewBitDepth)
+    {
+        connect(ui->comboPreviewBitDepth, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, [this](int)
+                { applyPreviewSettingsToActiveSession(); });
     }
 
 #ifdef _WIN32
@@ -904,14 +1260,14 @@ void MainWindow::setupConnections()
         connect(ui->actionOpenLogFolder, &QAction::triggered, this, &MainWindow::onOpenLogFolder);
     if (ui->actionOpenSnapshot)
         connect(ui->actionOpenSnapshot, &QAction::triggered, this, &MainWindow::onOpenSnapshot);
+    if (ui->actionOpenGigabyteRaw)
+        connect(ui->actionOpenGigabyteRaw, &QAction::triggered, this, &MainWindow::onOpenGigabyteRaw);
     if (ui->actionInputInfo)
         connect(ui->actionInputInfo, &QAction::triggered, this, &MainWindow::onShowInputInfo);
     if (ui->actionDisplayInfo)
         connect(ui->actionDisplayInfo, &QAction::triggered, this, &MainWindow::onShowDisplayInfo);
     if (ui->btnSnapshot)
         connect(ui->btnSnapshot, &QPushButton::clicked, this, &MainWindow::onSnapshot);
-    if (ui->actionOpenVendorPropertyPageTest)
-        connect(ui->actionOpenVendorPropertyPageTest, &QAction::triggered, this, &MainWindow::onOpenVendorPropertyPageTest);
     if (ui->btnOpenTiff)
         connect(ui->btnOpenTiff, &QPushButton::clicked, this, &MainWindow::onOpenTiffAnalyze);
     if (ui->actionOpenTiffAnalyzer)
@@ -920,9 +1276,55 @@ void MainWindow::setupConnections()
 
 void MainWindow::logStartupInfo()
 {
+    MainWindow::postLog(QStringLiteral("Viewer version: %1").arg(QString::fromLatin1(QT6_VIEWER_VERSION)));
+    MainWindow::postLog(QStringLiteral("gcapture SDK version: %1").arg(QString::fromUtf8(gcap_version_string())));
+
     const QString logPath = qApp ? qApp->property("logPath").toString() : QString();
     if (!logPath.isEmpty())
         MainWindow::postLog(QStringLiteral("Log file: %1").arg(logPath));
+}
+
+void MainWindow::onOpenGigabyteRaw()
+{
+    const QString path = QFileDialog::getOpenFileName(
+        this,
+        tr("Open GIGABYTE RAW"),
+        QCoreApplication::applicationDirPath() + "/snapshots",
+        tr("GIGABYTE RAW (*.raw);;All Files (*.*)"));
+    if (path.isEmpty())
+        return;
+
+    const GigabyteRawLoadResult loaded = loadGigabyteRawImage(path);
+    if (loaded.image.isNull())
+    {
+        QMessageBox::warning(this,
+                             tr("Open GIGABYTE RAW"),
+                             tr("Failed to load GIGABYTE RAW:\n%1\n\n%2").arg(path, loaded.error));
+        return;
+    }
+
+    if (!rawPreviewWindow_)
+    {
+        rawPreviewWindow_ = new previewwindow();
+        rawPreviewWindow_->setWindowTitle(QStringLiteral("GIGABYTE RAW Preview"));
+        rawPreviewWindow_->resize(1280, 720);
+    }
+
+    rawPreviewWindow_->show();
+    rawPreviewWindow_->resizeToSourceContent(loaded.image.width(), loaded.image.height());
+    rawPreviewWindow_->setImportedFrame(loaded.image);
+    rawPreviewWindow_->raise();
+    rawPreviewWindow_->activateWindow();
+
+    const QString fileName = QFileInfo(path).fileName();
+    MainWindow::postLog(QStringLiteral("[GIGABYTE_RAW] loaded %1 format=%2 sourceBitDepth=%3 size=%4x%5")
+                            .arg(fileName,
+                                 loaded.format,
+                                 QString::number(loaded.sourceBitDepth),
+                                 QString::number(loaded.image.width()),
+                                 QString::number(loaded.image.height())));
+    if (ui->statusbar)
+        ui->statusbar->showMessage(QStringLiteral("Loaded GIGABYTE RAW: %1").arg(fileName), 6000);
 }
 
 void MainWindow::postLog(const QString &line, bool isError)
@@ -1003,11 +1405,12 @@ void MainWindow::onOpenTiffAnalyze()
         {
             ui->labelinfo1->setEnabled(true);
             ui->labelinfo1->setText(
-                tr("TIFF: %1 | stored=%2-bit | effective=%3-bit | 10-bit ramp=%4")
+                tr("TIFF: %1 | stored=%2-bit | effective=%3-bit | 10-bit evidence=%4 | ramp=%5")
                     .arg(QFileInfo(path).fileName())
                     .arg(lastTiffReport_.storedBitDepth)
                     .arg(lastTiffReport_.effectiveBitDepth)
-                    .arg(lastTiffReport_.likelyTenBitRamp ? tr("Yes") : tr("No")));
+                    .arg(lastTiffReport_.likelyTenBitContent ? tr("Yes") : tr("No"))
+                    .arg(lastTiffReport_.rampStatusText));
         }
         else
         {
@@ -1019,11 +1422,12 @@ void MainWindow::onOpenTiffAnalyze()
     if (lastTiffReport_.ok)
     {
         MainWindow::postLog(
-            QStringLiteral("[TIFF] %1 stored=%2 effective=%3 ramp=%4 fmt=%5 range=%6..%7 unique=%8")
+            QStringLiteral("[TIFF] %1 stored=%2 effective=%3 likely10=%4 rampStatus=%5 fmt=%6 range=%7..%8 unique=%9")
                 .arg(path)
                 .arg(lastTiffReport_.storedBitDepth)
                 .arg(lastTiffReport_.effectiveBitDepth)
-                .arg(lastTiffReport_.likelyTenBitRamp ? QStringLiteral("Yes") : QStringLiteral("No"))
+                .arg(lastTiffReport_.likelyTenBitContent ? QStringLiteral("Yes") : QStringLiteral("No"))
+                .arg(lastTiffReport_.rampStatusText)
                 .arg(lastTiffReport_.pixelFormatName)
                 .arg(lastTiffReport_.minValue)
                 .arg(lastTiffReport_.maxValue)

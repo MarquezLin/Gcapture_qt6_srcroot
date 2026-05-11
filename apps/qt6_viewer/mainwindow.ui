@@ -86,10 +86,20 @@
     <item row="1" column="1">
      <widget class="QComboBox" name="comboGpu"/>
     </item>
+    <item row="1" column="5">
+     <widget class="QComboBox" name="comboPixelFormat"/>
+    </item>
     <item row="0" column="4">
      <widget class="QPushButton" name="btnPreview">
       <property name="text">
        <string>Show Preview</string>
+      </property>
+     </widget>
+    </item>
+    <item row="0" column="6">
+     <widget class="QComboBox" name="comboPreviewBitDepth">
+      <property name="enabled">
+       <bool>true</bool>
       </property>
      </widget>
     </item>
@@ -113,12 +123,6 @@
     <addaction name="actionDisplayInfo"/>
     <addaction name="actionProcAmp"/>
    </widget>
-   <widget class="QMenu" name="menuDebug">
-    <property name="title">
-     <string>Debug</string>
-    </property>
-    <addaction name="actionOpenVendorPropertyPageTest"/>
-   </widget>
    <widget class="QMenu" name="menuOpen">
     <property name="title">
      <string>Open</string>
@@ -126,11 +130,11 @@
     <addaction name="actionOpenRecordFolder"/>
     <addaction name="actionOpenLogFolder"/>
     <addaction name="actionOpenSnapshot"/>
+    <addaction name="actionOpenGigabyteRaw"/>
     <addaction name="actionOpenTiffAnalyzer"/>
    </widget>
    <addaction name="menuView"/>
    <addaction name="menuOpen"/>
-   <addaction name="menuDebug"/>
   </widget>
   <widget class="QStatusBar" name="statusbar"/>
   <action name="actionOpenTiffAnalyzer">
@@ -139,6 +143,14 @@
    </property>
    <property name="text">
     <string>Open TIFF Analyzer...</string>
+   </property>
+  </action>
+  <action name="actionOpenGigabyteRaw">
+   <property name="enabled">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Open GIGABYTE RAW...</string>
    </property>
   </action>
   <action name="actionDebugLog">
@@ -174,11 +186,6 @@
   <action name="actionOpenRecordFolder">
    <property name="text">
     <string>Record folder</string>
-   </property>
-  </action>
-  <action name="actionOpenVendorPropertyPageTest">
-   <property name="text">
-    <string>Open Vendor Property Page (Test)</string>
    </property>
   </action>
  </widget>

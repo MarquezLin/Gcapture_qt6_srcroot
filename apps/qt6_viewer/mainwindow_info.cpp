@@ -35,8 +35,11 @@ static const char *packetFmtNameInfo(int fmt)
 static QString formatVideoCapDisplay(const gcap_video_cap_t &cap)
 {
     const double fps = (cap.fps_den > 0) ? (double(cap.fps_num) / double(cap.fps_den)) : 0.0;
+    const QString nativeName = cap.subtype_name[0]
+                                   ? QString::fromUtf8(cap.subtype_name)
+                                   : QString::fromLatin1(packetFmtNameInfo(cap.pixfmt));
     QString text = QStringLiteral("%1 %2x%3")
-                       .arg(QString::fromLatin1(packetFmtNameInfo(cap.pixfmt)))
+                       .arg(nativeName)
                        .arg(cap.width)
                        .arg(cap.height);
     if (fps > 0.0)
@@ -57,20 +60,40 @@ static QString formatPropertyPageDisplay(const gcap_property_page_t &page)
 
 void MainWindow::ensureDeviceCapabilityCache(int deviceIndex)
 {
-    if (deviceIndex < 0)
+    const int backend = ui && ui->comboBackend ? ui->comboBackend->currentData().toInt() : GCAP_BACKEND_DSHOW;
+
+    if (deviceIndex < 0 || backend == 100)
     {
+        cachedDeviceCapsBackend_ = -1;
         cachedDeviceCapsIndex_ = -1;
         cachedSupportedFormats_.clear();
         cachedPropertyPages_.clear();
         return;
     }
 
-    if (cachedDeviceCapsIndex_ == deviceIndex && (!cachedSupportedFormats_.isEmpty() || !cachedPropertyPages_.isEmpty()))
+    if (cachedDeviceCapsBackend_ == backend && cachedDeviceCapsIndex_ == deviceIndex &&
+        (!cachedSupportedFormats_.isEmpty() || !cachedPropertyPages_.isEmpty()))
         return;
 
+    cachedDeviceCapsBackend_ = backend;
     cachedDeviceCapsIndex_ = deviceIndex;
     cachedSupportedFormats_.clear();
     cachedPropertyPages_.clear();
+
+    // Detailed StreamCaps and vendor property pages are DirectShow-specific APIs.
+    // Do not query them with a WinMF device index, because backend indexes can differ.
+    if (backend != GCAP_BACKEND_DSHOW)
+    {
+        const int fmtCount = gcap_enum_supported_pixel_formats(backend, deviceIndex, nullptr, 0);
+        if (fmtCount > 0)
+        {
+            std::vector<gcap_pixfmt_t> formats(static_cast<size_t>(fmtCount));
+            const int written = gcap_enum_supported_pixel_formats(backend, deviceIndex, formats.data(), static_cast<int>(formats.size()));
+            for (int i = 0; i < written; ++i)
+                cachedSupportedFormats_ << QString::fromLatin1(packetFmtNameInfo(formats[static_cast<size_t>(i)]));
+        }
+        return;
+    }
 
     const int capCount = gcap_enum_video_caps(deviceIndex, nullptr, 0);
     if (capCount > 0)
@@ -93,15 +116,73 @@ void MainWindow::ensureDeviceCapabilityCache(int deviceIndex)
 
 void MainWindow::invalidateDeviceCapabilityCache()
 {
+    cachedDeviceCapsBackend_ = -1;
     cachedDeviceCapsIndex_ = -1;
     cachedSupportedFormats_.clear();
     cachedPropertyPages_.clear();
 }
 
+void MainWindow::updateCapabilityLabel()
+{
+    if (!ui || !ui->labelinfo1)
+        return;
+
+    ui->labelinfo1->setEnabled(true);
+    ui->labelinfo1->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    ui->labelinfo1->setWordWrap(false);
+
+    // Prefer the active provider's open-graph selectable list. This is the list
+    // actually used by SetFormat retry after SDK filtering/policy. For WDM devices
+    // such as Blackmagic, a separate capability enumeration can disagree with the
+    // active graph and show misleading modes.
+    if (h_)
+    {
+        gcap_runtime_info_t rt{};
+        if (gcap_get_runtime_info(h_, &rt) == GCAP_OK && rt.selectable_caps_inline[0])
+        {
+            const QString inlineText = QString::fromUtf8(rt.selectable_caps_inline);
+            const QString tooltipText = rt.selectable_caps_tooltip[0]
+                                            ? QString::fromUtf8(rt.selectable_caps_tooltip)
+                                            : inlineText;
+            ui->labelinfo1->setText(tr("Caps(Open): %1").arg(inlineText));
+            ui->labelinfo1->setToolTip(tr("Active open-graph selectable modes after SDK filtering/policy:\n%1")
+                                           .arg(tooltipText));
+            return;
+        }
+    }
+
+    ensureDeviceCapabilityCache(currentDeviceIndex());
+
+    QStringList display = cachedSupportedFormats_;
+    display.removeDuplicates();
+
+    if (display.isEmpty())
+    {
+        ui->labelinfo1->setText(tr("Caps: --"));
+        ui->labelinfo1->setToolTip(tr("No capability list available for the selected backend/device."));
+        return;
+    }
+
+    const int maxInline = 6;
+    QStringList inlineItems = display.mid(0, maxInline);
+    QString inlineText = inlineItems.join(QStringLiteral(" | "));
+    if (display.size() > maxInline)
+        inlineText += tr(" | ... +%1 more").arg(display.size() - maxInline);
+
+    ui->labelinfo1->setText(tr("Caps(Enum): %1").arg(inlineText));
+    ui->labelinfo1->setToolTip(tr("Capability list from a separate enumeration query. The active open graph may differ on some drivers:\n%1")
+                                   .arg(display.join(QStringLiteral("\n"))));
+}
+
 
 int MainWindow::currentDeviceIndex() const
 {
-    return (ui && ui->comboDevice) ? ui->comboDevice->currentIndex() : 0;
+    if (!ui || !ui->comboDevice || ui->comboDevice->currentIndex() < 0)
+        return -1;
+
+    bool ok = false;
+    const int devIndex = ui->comboDevice->currentData().toInt(&ok);
+    return ok ? devIndex : -1;
 }
 
 QString MainWindow::currentDeviceText() const
@@ -230,6 +311,7 @@ void MainWindow::refreshCaptureInfoFromSdkAndRuntime(bool throttleDeviceProps)
     captureInfo_.supportedFormats = cachedSupportedFormats_;
     captureInfo_.propertyPages = cachedPropertyPages_;
     lastInfoText_ = formatCaptureDeviceInfo(captureInfo_, avgFps_);
+    updateCapabilityLabel();
 }
 
 void MainWindow::refreshDisplayInfoFromFrame(const QImage &img)
@@ -341,30 +423,6 @@ void MainWindow::onShowInputInfo()
     ensureSignalInfoDialog();
     refreshSignalInfoDialog();
     showAndActivateDialog(infoDlg_);
-}
-
-void MainWindow::onOpenVendorPropertyPageTest()
-{
-#ifdef _WIN32
-    const int devIndex = ui && ui->comboDevice ? ui->comboDevice->currentIndex() : 0;
-    MainWindow::postLog(QStringLiteral("[VendorPageTest] begin devIndex=%1").arg(devIndex));
-
-    const bool ok = (gcap_open_vendor_property_page(devIndex) != 0);
-    MainWindow::postLog(QStringLiteral("[VendorPageTest] launch result=%1 devIndex=%2")
-                            .arg(ok ? QStringLiteral("STARTED") : QStringLiteral("FAIL"))
-                            .arg(devIndex),
-                        !ok);
-    if (!ok)
-    {
-        QMessageBox::warning(this,
-                             tr("Vendor Property Page"),
-                             tr("Open Vendor Property Page failed.\nPlease check debug log."));
-    }
-#else
-    QMessageBox::information(this,
-                             tr("Vendor Property Page"),
-                             tr("This test is only available on Windows."));
-#endif
 }
 
 void MainWindow::onShowDisplayInfo()

@@ -65,6 +65,27 @@ for %%F in (gcapture.dll gdisplay.dll CaptureSDK.dll) do (
     )
 )
 
+rem === Copy FFmpeg runtime DLLs ===
+set "SRC_ROOT=%BUILD_ROOT%\..\.."
+set "FFMPEG_BIN=%SRC_ROOT%\third_party\ffmpeg\bin"
+
+if exist "%FFMPEG_BIN%" (
+    echo Copy FFmpeg DLLs
+    copy /y "%FFMPEG_BIN%\*.dll" "%OUT_DIR%\" >nul
+) else (
+    echo WARNING: FFmpeg bin not found: "%FFMPEG_BIN%"
+)
+
+rem === Copy Edid ===
+set "EDID_EXE=%SRC_ROOT%\third_party\edid-decode\vs\x64\Release"
+
+if exist "%EDID_EXE%" (
+    echo Copy edid-decode.exe
+    copy /y "%EDID_EXE%\edid-decode.exe" "%OUT_DIR%\" >nul
+) else (
+    echo WARNING: edid-decode.exe not found: "%EDID_EXE%"
+)
+
 echo.
 echo ============================================================
 echo [3/5] Run windeployqt
@@ -88,18 +109,27 @@ echo ============================================================
 if exist "%ZIP_OUT%" del /f /q "%ZIP_OUT%"
 
 powershell -NoProfile -ExecutionPolicy Bypass -Command "Compress-Archive -Path '%OUT_DIR%\*' -DestinationPath '%ZIP_OUT%' -Force"
+echo PowerShell errorlevel=%errorlevel%
+
 if errorlevel 1 (
     echo ERROR: Compress-Archive failed. (Need PowerShell 5+)
     pause
     exit /b 1
 )
 
-echo.
+if not exist "%ZIP_OUT%" (
+    echo ERROR: Zip file was not created.
+    pause
+    exit /b 1
+)
+
+cls
 echo ============================================================
 echo [5/5] Done
 echo ============================================================
 echo Output folder: "%OUT_DIR%"
 echo Zip         : "%ZIP_OUT%"
 echo.
-pause
-endlocal
+dir "%ZIP_OUT%"
+echo.
+cmd /k

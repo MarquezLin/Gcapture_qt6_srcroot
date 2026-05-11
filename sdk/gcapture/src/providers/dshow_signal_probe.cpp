@@ -1,4 +1,5 @@
 #include "dshow_signal_probe.h"
+#include "../core/logging.h"
 
 #include <objbase.h>
 #include <dvdmedia.h>
@@ -71,7 +72,7 @@ namespace
     static void dshow_probe_log(const std::string &s)
     {
         const std::wstring line = utf8_to_wide(("[DShowSignalProbe] " + s).c_str()) + L"\n";
-        OutputDebugStringW(line.c_str());
+        gcap_log_debug_w(line.c_str());
     }
 
     static std::string wide_to_utf8(const wchar_t *ws)
@@ -453,7 +454,7 @@ namespace
             WNDCLASSW wc = {};
             wc.lpfnWndProc = DefWindowProcW;
             wc.hInstance = GetModuleHandleW(NULL);
-            wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+            wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
             wc.lpszClassName = kClassName;
             ATOM atom = RegisterClassW(&wc);
             if (atom)
@@ -1085,6 +1086,15 @@ void dshow_dump_signal_diagnostics_by_index(int devIndex)
         dshow_probe_log("Probe failed.");
 }
 
+
+static bool dshow_known_capture_subtype(const GUID &sub)
+{
+    return sub == MEDIASUBTYPE_NV12 || sub == MEDIASUBTYPE_YUY2 || sub == MEDIASUBTYPE_Y210 ||
+           sub == MEDIASUBTYPE_RGB24 || sub == MEDIASUBTYPE_RGB32 || sub == MEDIASUBTYPE_ARGB32 ||
+           sub == MFVideoFormat_NV12 || sub == MFVideoFormat_YUY2 || sub == MFVideoFormat_P010 ||
+           sub == MFVideoFormat_Y210 || sub == MFVideoFormat_ARGB32;
+}
+
 gcap_pixfmt_t gcap_subtype_to_pixfmt(const GUID &sub)
 {
     if (sub == MEDIASUBTYPE_NV12)
@@ -1093,6 +1103,8 @@ gcap_pixfmt_t gcap_subtype_to_pixfmt(const GUID &sub)
         return GCAP_FMT_YUY2;
     if (sub == MEDIASUBTYPE_Y210)
         return GCAP_FMT_Y210;
+    if (sub == MEDIASUBTYPE_RGB24 || sub == MEDIASUBTYPE_RGB32 || sub == MEDIASUBTYPE_ARGB32)
+        return GCAP_FMT_ARGB;
 #ifdef MFVideoFormat_NV12
     if (sub == MFVideoFormat_NV12)
         return GCAP_FMT_NV12;
@@ -1105,7 +1117,7 @@ gcap_pixfmt_t gcap_subtype_to_pixfmt(const GUID &sub)
     if (sub == MFVideoFormat_ARGB32)
         return GCAP_FMT_ARGB;
 #endif
-    return GCAP_FMT_ARGB;
+    return GCAP_FMT_YUY2;
 }
 
 int gcap_pixfmt_bitdepth(gcap_pixfmt_t f)
@@ -1122,25 +1134,29 @@ int gcap_pixfmt_bitdepth(gcap_pixfmt_t f)
     }
 }
 
-const char *gcap_pixfmt_name(gcap_pixfmt_t f)
+
+static DWORD gcap_make_fourcc(char a, char b, char c, char d)
 {
-    switch (f)
-    {
-    case GCAP_FMT_NV12:
-        return "NV12";
-    case GCAP_FMT_YUY2:
-        return "YUY2";
-    case GCAP_FMT_P010:
-        return "P010";
-    case GCAP_FMT_Y210:
-        return "Y210";
-    case GCAP_FMT_ARGB:
-        return "ARGB";
-    default:
-        return "Unknown";
-    }
+    return (static_cast<DWORD>(static_cast<unsigned char>(a))      ) |
+           (static_cast<DWORD>(static_cast<unsigned char>(b)) <<  8) |
+           (static_cast<DWORD>(static_cast<unsigned char>(c)) << 16) |
+           (static_cast<DWORD>(static_cast<unsigned char>(d)) << 24);
 }
 
+static bool gcap_is_dshow_fourcc_subtype(const GUID &g, DWORD fourcc)
+{
+    return g.Data1 == fourcc &&
+           g.Data2 == 0x0000 &&
+           g.Data3 == 0x0010 &&
+           g.Data4[0] == 0x80 &&
+           g.Data4[1] == 0x00 &&
+           g.Data4[2] == 0x00 &&
+           g.Data4[3] == 0xAA &&
+           g.Data4[4] == 0x00 &&
+           g.Data4[5] == 0x38 &&
+           g.Data4[6] == 0x9B &&
+           g.Data4[7] == 0x71;
+}
 
 const char *gcap_subtype_name(const GUID &sub)
 {
@@ -1150,6 +1166,20 @@ const char *gcap_subtype_name(const GUID &sub)
         return "YUY2";
     if (sub == MEDIASUBTYPE_Y210)
         return "Y210";
+    if (sub == MEDIASUBTYPE_RGB24)
+        return "RGB24";
+    if (sub == MEDIASUBTYPE_RGB32)
+        return "RGB32";
+    if (sub == MEDIASUBTYPE_ARGB32)
+        return "ARGB32";
+    if (gcap_is_dshow_fourcc_subtype(sub, gcap_make_fourcc('H', 'D', 'Y', 'C')))
+        return "HDYC";
+    if (gcap_is_dshow_fourcc_subtype(sub, gcap_make_fourcc('U', 'Y', 'V', 'Y')))
+        return "UYVY";
+    if (gcap_is_dshow_fourcc_subtype(sub, gcap_make_fourcc('v', '2', '1', '0')))
+        return "v210";
+    if (gcap_is_dshow_fourcc_subtype(sub, gcap_make_fourcc('r', '2', '1', '0')))
+        return "r210";
 
     if (sub == MFVideoFormat_NV12)
         return "NV12";
@@ -1340,6 +1370,8 @@ static bool dshow_extract_video_cap(const AM_MEDIA_TYPE &mt, gcap_video_cap_t &o
     DShowSignalProbeResult tmp{};
     if (!dshow_extract_media_type(mt, tmp))
         return false;
+    if (!dshow_known_capture_subtype(tmp.subtype))
+        return false;
 
     out.width = tmp.width;
     out.height = tmp.height;
@@ -1347,6 +1379,7 @@ static bool dshow_extract_video_cap(const AM_MEDIA_TYPE &mt, gcap_video_cap_t &o
     out.fps_den = tmp.fps_den;
     out.pixfmt = gcap_subtype_to_pixfmt(tmp.subtype);
     out.bit_depth = gcap_pixfmt_bitdepth(out.pixfmt);
+    StringCchCopyA(out.subtype_name, ARRAYSIZE(out.subtype_name), gcap_subtype_name(tmp.subtype));
     return (out.width > 0 && out.height > 0);
 }
 

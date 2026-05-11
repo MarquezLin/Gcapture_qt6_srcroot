@@ -1,4 +1,5 @@
 // Avoid Windows min/max macros breaking std::min/std::max
+#include "../core/logging.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -13,7 +14,7 @@
 #include <algorithm>
 #include <sstream>
 #include <comdef.h>  // for _com_error
-#include <windows.h> // for OutputDebugStringA
+#include <windows.h>
 #include <string>
 #include <thread>
 #include <mutex>
@@ -29,6 +30,7 @@
 #include <set>
 #include <array>
 #include <vector>
+#include <cstring>
 namespace
 {
     // DEVPROPKEY = { fmtid(GUID), pid }
@@ -51,46 +53,55 @@ using Microsoft::WRL::ComPtr;
 
 static std::string hr_msg(HRESULT hr)
 {
-    _com_error ce(hr);
+    wchar_t *wmsg = nullptr;
+    DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS;
+    DWORD lenW = FormatMessageW(flags, nullptr, static_cast<DWORD>(hr),
+                                MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+                                reinterpret_cast<LPWSTR>(&wmsg), 0, nullptr);
 
-    const wchar_t *wmsg =
-        ce.ErrorMessage() ? ce.ErrorMessage() : L"unknown";
+    if (lenW == 0 || !wmsg)
+    {
+        char buf[32];
+        sprintf_s(buf, "0x%08X", static_cast<unsigned int>(hr));
+        return std::string(buf);
+    }
 
-    // wchar_t → UTF-8 std::string
-    int len = WideCharToMultiByte(
-        CP_UTF8, 0,
-        wmsg, -1,
-        nullptr, 0,
-        nullptr, nullptr);
+    while (lenW > 0 && (wmsg[lenW - 1] == L'\r' || wmsg[lenW - 1] == L'\n' || wmsg[lenW - 1] == L' '))
+        --lenW;
+    wmsg[lenW] = L'\0';
 
-    std::string msg(len - 1, '\0');
-    WideCharToMultiByte(
-        CP_UTF8, 0,
-        wmsg, -1,
-        msg.data(), len,
-        nullptr, nullptr);
+    int len = WideCharToMultiByte(CP_UTF8, 0, wmsg, -1, nullptr, 0, nullptr, nullptr);
+    std::string out;
+    if (len > 0)
+    {
+        out.resize(static_cast<size_t>(len - 1));
+        WideCharToMultiByte(CP_UTF8, 0, wmsg, -1, out.data(), len, nullptr, nullptr);
+    }
 
-    std::ostringstream oss;
-    oss << "hr=0x"
-        << std::hex << std::uppercase << (unsigned long)hr
-        << " (" << msg << ")";
-    return oss.str();
+    LocalFree(wmsg);
+    return out.empty() ? std::string("unknown") : out;
 }
 
 static const char *dxgi_format_name_local(DXGI_FORMAT fmt)
 {
     switch (fmt)
     {
-    case DXGI_FORMAT_UNKNOWN: return "UNKNOWN";
-    case DXGI_FORMAT_B8G8R8A8_UNORM: return "B8G8R8A8_UNORM";
-    case DXGI_FORMAT_R10G10B10A2_UNORM: return "R10G10B10A2_UNORM";
-    case DXGI_FORMAT_R16G16B16A16_FLOAT: return "R16G16B16A16_FLOAT";
-    case DXGI_FORMAT_NV12: return "NV12";
-    case DXGI_FORMAT_P010: return "P010";
-    default: return "OTHER";
+    case DXGI_FORMAT_UNKNOWN:
+        return "UNKNOWN";
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+        return "B8G8R8A8_UNORM";
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+        return "R10G10B10A2_UNORM";
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        return "R16G16B16A16_FLOAT";
+    case DXGI_FORMAT_NV12:
+        return "NV12";
+    case DXGI_FORMAT_P010:
+        return "P010";
+    default:
+        return "OTHER";
     }
 }
-
 
 struct P010EvidenceStats
 {
@@ -199,7 +210,8 @@ static std::vector<std::string> p010_evidence_log_lines(const char *tag, const P
             << " values=[";
         for (int i = 0; i < st.linescan_count; ++i)
         {
-            if (i) oss << ",";
+            if (i)
+                oss << ",";
             oss << st.linescan_values[(size_t)i];
         }
         oss << "]";
@@ -290,12 +302,12 @@ static gcap_pixfmt_t mfsub_to_gcap(const GUID &sub)
 
 static GUID mf_subtype_from_profile_fmt(gcap_pixfmt_t fmt)
 {
-    return (fmt == GCAP_FMT_P010) ? MFVideoFormat_P010
-         : (fmt == GCAP_FMT_Y210) ? MFVideoFormat_Y210
-         : (fmt == GCAP_FMT_NV12) ? MFVideoFormat_NV12
-         : (fmt == GCAP_FMT_YUY2) ? MFVideoFormat_YUY2
-         : (fmt == GCAP_FMT_ARGB) ? MFVideoFormat_ARGB32
-                                  : GUID_NULL;
+    return (fmt == GCAP_FMT_P010)   ? MFVideoFormat_P010
+           : (fmt == GCAP_FMT_Y210) ? MFVideoFormat_Y210
+           : (fmt == GCAP_FMT_NV12) ? MFVideoFormat_NV12
+           : (fmt == GCAP_FMT_YUY2) ? MFVideoFormat_YUY2
+           : (fmt == GCAP_FMT_ARGB) ? MFVideoFormat_ARGB32
+                                    : GUID_NULL;
 }
 
 static const char *mf_explicit_name(const GUID &g)
@@ -305,12 +317,12 @@ static const char *mf_explicit_name(const GUID &g)
 
 static int mf_quality_rank(const GUID &s)
 {
-    return (s == MFVideoFormat_P010) ? 5
-         : (s == MFVideoFormat_Y210) ? 4
-         : (s == MFVideoFormat_YUY2) ? 3
-         : (s == MFVideoFormat_NV12) ? 2
-         : (s == MFVideoFormat_ARGB32) ? 1
-                                       : 0;
+    return (s == MFVideoFormat_Y210)     ? 5
+           : (s == MFVideoFormat_YUY2)   ? 4
+           : (s == MFVideoFormat_NV12)   ? 3
+           : (s == MFVideoFormat_ARGB32) ? 2
+           : (s == MFVideoFormat_P010)   ? 1
+                                         : 0;
 }
 
 static int pixfmt_bitdepth(gcap_pixfmt_t f)
@@ -454,7 +466,6 @@ bool WinMFProvider::getDeviceProps(gcap_device_props_t &out)
     return true;
 }
 
-
 static void fill_vendor_rgb_inferred_input_signal_mf(gcap_signal_status_t &out, bool hasCustomPage, const GUID &activeSubtype)
 {
     if (!hasCustomPage)
@@ -540,12 +551,13 @@ void WinMFProvider::probe_loop()
     while (probe_running_)
     {
         pending_media_change_ = false;
-    media_change_hits_ = 0;
-    last_media_change_ms_ = 0;
+        media_change_hits_ = 0;
+        last_media_change_ms_ = 0;
 
-    refresh_signal_probe(true);
+        refresh_signal_probe(true);
         std::unique_lock<std::mutex> lk(signal_probe_mtx_);
-        probe_cv_.wait_for(lk, std::chrono::milliseconds(1000), [this] { return !probe_running_.load(); });
+        probe_cv_.wait_for(lk, std::chrono::milliseconds(1000), [this]
+                           { return !probe_running_.load(); });
     }
 }
 
@@ -667,6 +679,35 @@ bool WinMFProvider::setProcessing(const gcap_processing_opts_t &opts)
     return false;
 }
 
+bool WinMFProvider::getProcAmp(gcap_procamp_t &out)
+{
+    out = procamp_;
+    return true;
+}
+
+static gcap_procamp_range_t make_sdk_procamp_range(int current)
+{
+    gcap_procamp_range_t r{};
+    r.supported = 1;
+    r.min_value = 0;
+    r.max_value = 255;
+    r.step = 1;
+    r.default_value = 128;
+    r.current_value = std::clamp(current, 0, 255);
+    return r;
+}
+
+bool WinMFProvider::getProcAmpCaps(gcap_procamp_caps_t &out)
+{
+    memset(&out, 0, sizeof(out));
+    out.brightness = make_sdk_procamp_range(procamp_.brightness);
+    out.contrast = make_sdk_procamp_range(procamp_.contrast);
+    out.hue = make_sdk_procamp_range(procamp_.hue);
+    out.saturation = make_sdk_procamp_range(procamp_.saturation);
+    out.sharpness = make_sdk_procamp_range(procamp_.sharpness);
+    return true;
+}
+
 bool WinMFProvider::setProcAmp(const gcap_procamp_t &p)
 {
     // Clamp to 0..255 just in case caller passes out-of-range.
@@ -679,6 +720,12 @@ bool WinMFProvider::setProcAmp(const gcap_procamp_t &p)
     procamp_.saturation = clamp255(p.saturation);
     procamp_.sharpness = clamp255(p.sharpness);
     return true;
+}
+
+bool WinMFProvider::resetProcAmp()
+{
+    gcap_procamp_t neutral{128, 128, 128, 128, 128};
+    return setProcAmp(neutral);
 }
 
 // ---- logging helpers (for negotiated media type / stride debug) ----
@@ -712,7 +759,6 @@ static int mf_default_stride_bytes(IMFMediaType *mt)
     int s = (int)(int32_t)raw;
     return s < 0 ? -s : s;
 }
-
 
 bool WinMFProvider::sync_current_media_type(bool *changed)
 {
@@ -836,8 +882,28 @@ gcap_status_t WinMFProvider::startRecording(const char *pathUtf8)
 
     UINT32 w = static_cast<UINT32>(cur_w_);
     UINT32 h = static_cast<UINT32>(cur_h_);
-    UINT32 fpsN = profile_.fps_num ? profile_.fps_num : 60;
-    UINT32 fpsD = profile_.fps_den ? profile_.fps_den : 1;
+
+    // Use the actually negotiated source frame rate for recording.
+    // A format-only UI selection leaves profile_.fps_num/profile_.fps_den as 0,
+    // and the old fallback opened SinkWriter at 60 fps even when the device
+    // negotiated 1920x1080 @ 30 fps.  That doubles encoder pressure and can
+    // make capture-card recording stutter.
+    UINT32 fpsN = (cur_fps_num_ > 0) ? static_cast<UINT32>(cur_fps_num_)
+                                     : (profile_.fps_num ? static_cast<UINT32>(profile_.fps_num) : 30u);
+    UINT32 fpsD = (cur_fps_den_ > 0) ? static_cast<UINT32>(cur_fps_den_)
+                                     : (profile_.fps_den ? static_cast<UINT32>(profile_.fps_den) : 1u);
+    if (fpsD == 0)
+        fpsD = 1;
+
+    {
+        std::ostringstream oss;
+        oss << "[WinMF] startRecording: negotiated=" << mf_subtype_name(cur_subtype_)
+            << " " << w << "x" << h << " @ " << fpsN;
+        if (fpsD != 1)
+            oss << "/" << fpsD;
+        oss << " fps";
+        emit_error(GCAP_OK, oss.str().c_str());
+    }
 
     std::wstring wpath = utf8_to_wstring(pathUtf8);
     // recording audio endpoint (empty => default)
@@ -848,7 +914,7 @@ gcap_status_t WinMFProvider::startRecording(const char *pathUtf8)
     if (!recorder_->open(wpath, w, h, fpsN, fpsD, isP010Format, audioIdW))
         return GCAP_EIO;
 
-    OutputDebugStringA("[WinMF] Recorder: startRecording()\\n");
+    gcap_log_debug("[WinMF] Recorder: startRecording()\\n");
     return GCAP_OK;
 }
 
@@ -859,7 +925,7 @@ gcap_status_t WinMFProvider::stopRecording()
     if (recorder_)
     {
         recorder_->close();
-        OutputDebugStringA("[WinMF] Recorder: stopRecording()\\n");
+        gcap_log_debug("[WinMF] Recorder: stopRecording()\\n");
     }
     return GCAP_OK;
 }
@@ -873,7 +939,7 @@ gcap_status_t WinMFProvider::setRecordingAudioDevice(const char *device_id_utf8)
     if (device_id_utf8 && *device_id_utf8)
         rec_audio_device_id_ = device_id_utf8;
 
-    OutputDebugStringA("[WinMF] Recorder audio endpoint set\n");
+    gcap_log_debug("[WinMF] Recorder audio endpoint set\n");
     return GCAP_OK;
 }
 
@@ -881,7 +947,7 @@ gcap_status_t WinMFProvider::setRecordingAudioDevice(const char *device_id_utf8)
     do                                                                          \
     {                                                                           \
         std::string __m = std::string("[WinMF] ") + stage + " : " + hr_msg(hr); \
-        OutputDebugStringA((__m + "\n").c_str());                               \
+        gcap_log_debug((__m + "\n").c_str());                               \
     } while (0)
 
 // Member-scope debug: also forward to app log (via emit_error(GCAP_OK,...)).
@@ -908,7 +974,7 @@ static void ensure_mf()
         if (FAILED(hr)) {
             DBG("MFStartup", hr);
             // 這通常是 Windows N/Server 未裝 Media Feature Pack
-            OutputDebugStringA("[WinMF] Media Foundation platform not initialized. Check 'Media Features' / Media Feature Pack.\n");
+            gcap_log_debug("[WinMF] Media Foundation platform not initialized. Check 'Media Features' / Media Feature Pack.\n");
         } });
 }
 
@@ -1011,6 +1077,91 @@ bool WinMFProvider::enumerate(std::vector<gcap_device_info_t> &list)
     return true;
 }
 
+
+int winmf_enum_supported_pixel_formats_by_index(int devIndex, gcap_pixfmt_t *outFormats, int maxFormats)
+{
+    ensure_mf();
+
+    ComPtr<IMFAttributes> attr;
+    if (FAILED(MFCreateAttributes(&attr, 1)))
+        return 0;
+    attr->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+
+    IMFActivate **pp = nullptr;
+    UINT32 count = 0;
+    HRESULT hr = MFEnumDeviceSources(attr.Get(), &pp, &count);
+    if (FAILED(hr) || devIndex < 0 || static_cast<UINT32>(devIndex) >= count)
+    {
+        if (pp)
+        {
+            for (UINT32 i = 0; i < count; ++i)
+                pp[i]->Release();
+            CoTaskMemFree(pp);
+        }
+        return 0;
+    }
+
+    ComPtr<IMFMediaSource> source;
+    hr = pp[devIndex]->ActivateObject(__uuidof(IMFMediaSource), reinterpret_cast<void **>(source.GetAddressOf()));
+    for (UINT32 i = 0; i < count; ++i)
+        pp[i]->Release();
+    CoTaskMemFree(pp);
+    if (FAILED(hr) || !source)
+        return 0;
+
+    ComPtr<IMFSourceReader> reader;
+    hr = MFCreateSourceReaderFromMediaSource(source.Get(), nullptr, reader.GetAddressOf());
+    if (FAILED(hr) || !reader)
+    {
+        source->Shutdown();
+        return 0;
+    }
+
+    std::vector<gcap_pixfmt_t> uniq;
+    auto push_unique = [&](gcap_pixfmt_t fmt)
+    {
+        if (fmt != GCAP_FMT_NV12 && fmt != GCAP_FMT_YUY2 && fmt != GCAP_FMT_Y210 && fmt != GCAP_FMT_P010 && fmt != GCAP_FMT_ARGB)
+            return;
+        for (auto e : uniq)
+            if (e == fmt)
+                return;
+        uniq.push_back(fmt);
+    };
+
+    for (DWORD i = 0;; ++i)
+    {
+        ComPtr<IMFMediaType> t;
+        hr = reader->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, i, &t);
+        if (hr == MF_E_NO_MORE_TYPES)
+            break;
+        if (FAILED(hr) || !t)
+            continue;
+        GUID major = GUID_NULL, sub = GUID_NULL;
+        if (FAILED(t->GetGUID(MF_MT_MAJOR_TYPE, &major)) || major != MFMediaType_Video)
+            continue;
+        if (FAILED(t->GetGUID(MF_MT_SUBTYPE, &sub)))
+            continue;
+
+        if (sub == MFVideoFormat_NV12 || sub == MFVideoFormat_YUY2 || sub == MFVideoFormat_Y210 || sub == MFVideoFormat_P010 ||
+            sub == MFVideoFormat_ARGB32 || sub == MFVideoFormat_RGB32 || sub == MFVideoFormat_RGB24)
+        {
+            push_unique((sub == MFVideoFormat_ARGB32 || sub == MFVideoFormat_RGB32 || sub == MFVideoFormat_RGB24) ? GCAP_FMT_ARGB : mfsub_to_gcap(sub));
+        }
+    }
+
+    reader.Reset();
+    if (source)
+        source->Shutdown();
+    source.Reset();
+
+    if (!outFormats || maxFormats <= 0)
+        return static_cast<int>(uniq.size());
+    const int n = (std::min)(maxFormats, static_cast<int>(uniq.size()));
+    for (int i = 0; i < n; ++i)
+        outFormats[i] = uniq[static_cast<size_t>(i)];
+    return n;
+}
+
 bool WinMFProvider::create_reader_cpu_only(int devIndex)
 {
     // enumerate & activate
@@ -1087,7 +1238,12 @@ bool WinMFProvider::open(int index)
     }
 
     refresh_signal_probe(true);
-    const bool profileAuto = (profile_.width <= 0 && profile_.height <= 0 && profile_.fps_num <= 0 && profile_.fps_den <= 0 && profile_.format == GCAP_FMT_NV12);
+    // IMPORTANT:
+    // GCAP_FMT_NV12 is also the enum value used when the UI explicitly selects NV12.
+    // Do not treat "format == NV12 && width/height/fps == 0" as AUTO, otherwise
+    // Format: NV12 becomes explicit=AUTO and the HQ policy may still negotiate YUY2.
+    // AUTO is represented by profile_.mode == GCAP_PROFILE_DEVICE_DEFAULT.
+    const bool profileAuto = (profile_.mode == GCAP_PROFILE_DEVICE_DEFAULT);
     const GUID preferredSub = profileAuto ? GUID_NULL : mf_subtype_from_profile_fmt(profile_.format);
 
     if (prefer_gpu_)
@@ -1127,7 +1283,7 @@ bool WinMFProvider::open(int index)
     if (!create_reader_cpu_only(index))
     {
         emit_error(GCAP_EIO, "Create reader (CPU) failed");
-        OutputDebugStringA("[WinMF] open(): Create reader (CPU) failed\n");
+        gcap_log_debug("[WinMF] open(): Create reader (CPU) failed\n");
         return false;
     }
 
@@ -1167,7 +1323,7 @@ bool WinMFProvider::open(int index)
 
     refresh_signal_probe(true);
 
-    OutputDebugStringA("[WinMF] open(): using CPU pipeline\n");
+    gcap_log_debug("[WinMF] open(): using CPU pipeline\n");
     emit_error(GCAP_OK, "[WinMF] open(): using CPU pipeline");
     return true;
 }
@@ -1180,15 +1336,40 @@ bool WinMFProvider::setProfile(const gcap_profile_t &p)
     if (p.mode == GCAP_PROFILE_DEVICE_DEFAULT)
         return true;
 
+    // Before open(), only store the preference. open() / pick_best_native() will use profile_.format.
     if (!reader_)
         return true;
+
+    // UI format combo can create a "format-only" profile:
+    //   mode=CUSTOM, format=NV12/P010/..., width=0, height=0, fps=0.
+    // Do NOT call SetCurrentMediaType with 0x0 / 0fps after open(), otherwise MF returns
+    // an error and CaptureManager::applyCachedStateToProvider() makes gcap_open2() fail.
+    const bool formatOnly =
+        (p.width <= 0) &&
+        (p.height <= 0) &&
+        (p.fps_num <= 0) &&
+        (p.fps_den <= 0);
+
+    if (formatOnly)
+    {
+        std::ostringstream oss;
+        oss << "[WinMF] setProfile: format-only preference stored; skip post-open SetCurrentMediaType"
+            << ", preferred=" << mf_subtype_name(mf_subtype_from_profile_fmt(p.format));
+        emit_error(GCAP_OK, oss.str().c_str());
+        return true;
+    }
 
     ComPtr<IMFMediaType> mt;
     if (FAILED(MFCreateMediaType(&mt)))
         return false;
 
     mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    mt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+
+    GUID sub = mf_subtype_from_profile_fmt(p.format);
+    if (sub == GUID_NULL)
+        sub = MFVideoFormat_NV12;
+    mt->SetGUID(MF_MT_SUBTYPE, sub);
+
     MFSetAttributeSize(mt.Get(), MF_MT_FRAME_SIZE, p.width, p.height);
     MFSetAttributeRatio(mt.Get(), MF_MT_FRAME_RATE,
                         p.fps_num ? p.fps_num : 60,
@@ -1200,9 +1381,19 @@ bool WinMFProvider::setProfile(const gcap_profile_t &p)
 
     if (FAILED(hr))
     {
-        emit_error(GCAP_OK,
-                   "[WinMF] Custom profile rejected, fallback to device default");
-        return false;
+        std::ostringstream oss;
+        oss << "[WinMF] Custom profile rejected, keep current negotiated media type"
+            << ", requested=" << mf_subtype_name(sub)
+            << ", " << p.width << "x" << p.height
+            << " @ " << (p.fps_num ? p.fps_num : 60);
+        if ((p.fps_den ? p.fps_den : 1) != 1)
+            oss << "/" << (p.fps_den ? p.fps_den : 1);
+        oss << " fps";
+        emit_error(GCAP_OK, oss.str().c_str());
+
+        // Do not fail open() just because the post-open custom apply was rejected.
+        // The provider already has a negotiated media type from open().
+        return true;
     }
 
     emit_error(GCAP_OK, "[WinMF] Custom profile applied");
@@ -1663,6 +1854,90 @@ bool WinMFProvider::pick_best_native(const GUID &preferredSub, GUID &sub, UINT32
     std::sort(list.begin(), list.end(), [](const auto &a, const auto &b)
               { return a.score < b.score; });
     const auto &best = list[0];
+
+    // If the user explicitly selected NV12/P010 and the device does not expose that
+    // subtype as a native type, try asking SourceReader to output the requested
+    // subtype at the best matching size/fps. This is useful for recording, because
+    // MfRecorder currently accepts NV12/P010 only. If the driver/MF transform rejects
+    // it, we keep the old preview fallback below instead of failing open().
+    if ((preferredSub == MFVideoFormat_NV12 || preferredSub == MFVideoFormat_P010) &&
+        best.sub != preferredSub)
+    {
+        ComPtr<IMFMediaType> req;
+        if (SUCCEEDED(MFCreateMediaType(&req)) && req)
+        {
+            req->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            req->SetGUID(MF_MT_SUBTYPE, preferredSub);
+            MFSetAttributeSize(req.Get(), MF_MT_FRAME_SIZE, best.w, best.h);
+            if (best.fn > 0 && best.fd > 0)
+                MFSetAttributeRatio(req.Get(), MF_MT_FRAME_RATE, best.fn, best.fd);
+            MFSetAttributeRatio(req.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+
+            HRESULT hr = reader_->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, req.Get());
+            if (SUCCEEDED(hr))
+            {
+                ComPtr<IMFMediaType> cur;
+                UINT32 rw = 0, rh = 0, rfn = 0, rfd = 1;
+                GUID rsub = GUID_NULL;
+
+                if (SUCCEEDED(reader_->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur)) && cur)
+                {
+                    MFGetAttributeSize(cur.Get(), MF_MT_FRAME_SIZE, &rw, &rh);
+                    MFGetAttributeRatio(cur.Get(), MF_MT_FRAME_RATE, &rfn, &rfd);
+                    cur->GetGUID(MF_MT_SUBTYPE, &rsub);
+                    cur_stride_ = mf_default_stride_bytes(cur.Get());
+                }
+
+                if (rw == 0) rw = best.w;
+                if (rh == 0) rh = best.h;
+                if (rfn == 0) rfn = best.fn;
+                if (rfd == 0) rfd = best.fd ? best.fd : 1;
+                if (rsub == GUID_NULL) rsub = preferredSub;
+
+                if (cur_stride_ <= 0)
+                {
+                    if (rsub == MFVideoFormat_P010)
+                        cur_stride_ = (int)rw * 2;
+                    else if (rsub == MFVideoFormat_NV12)
+                        cur_stride_ = (int)rw;
+                    else if (rsub == MFVideoFormat_Y210)
+                        cur_stride_ = (int)rw * 4;
+                    else if (rsub == MFVideoFormat_YUY2)
+                        cur_stride_ = (int)rw * 2;
+                    else
+                        cur_stride_ = (int)rw * 4;
+                }
+
+                sub = rsub;
+                w = rw;
+                h = rh;
+                fn = rfn;
+                fd = rfd;
+                cpu_path_ = !use_dxgi_;
+
+                std::ostringstream oss;
+                oss << "[WinMF] pick_best_native: explicit=" << mf_explicit_name(preferredSub)
+                    << ", converted_output=" << mf_subtype_name(rsub)
+                    << " from native " << mf_subtype_name(best.sub)
+                    << ", " << rw << "x" << rh
+                    << " @ " << rfn;
+                if (rfd != 1)
+                    oss << "/" << rfd;
+                oss << " fps"
+                    << ", default_stride=" << cur_stride_ << " bytes";
+                emit_error(GCAP_OK, oss.str().c_str());
+                return true;
+            }
+            else
+            {
+                std::ostringstream oss;
+                oss << "[WinMF] explicit " << mf_explicit_name(preferredSub)
+                    << " conversion rejected, fallback to native " << mf_subtype_name(best.sub)
+                    << " hr=0x" << std::hex << (unsigned long)hr;
+                emit_error(GCAP_OK, oss.str().c_str());
+            }
+        }
+    }
 
     // 1) 優先保留可直接進目前管線的完整 media type
     if (best.sub == MFVideoFormat_P010 || best.sub == MFVideoFormat_NV12 ||
@@ -2901,7 +3176,7 @@ void WinMFProvider::loop()
 
             const int assumeStride =
                 (locked2d && srcPitchLong > 0) ? (int)srcPitchLong : (cur_stride_ > 0) ? cur_stride_
-                                                                                         : mf_row_bytes(cur_subtype_, cur_w_);
+                                                                                       : mf_row_bytes(cur_subtype_, cur_w_);
 
             int w = cur_w_;
             int h = cur_h_;
@@ -3091,7 +3366,6 @@ void WinMFProvider::loop()
 
                 yuvTex = upload_y210_packed_.Get();
             }
-
         }
 
         if (!yuvTex)
@@ -3146,17 +3420,17 @@ void WinMFProvider::loop()
         auto subtypeNameW = [](const GUID &subtype) -> const wchar_t *
         {
             return (subtype == MFVideoFormat_P010)     ? L"P010"
-                 : (subtype == MFVideoFormat_NV12)     ? L"NV12"
-                 : (subtype == MFVideoFormat_YUY2)     ? L"YUY2"
-                 : (subtype == MFVideoFormat_Y210)     ? L"Y210"
-                 : (subtype == MFVideoFormat_ARGB32)   ? L"ARGB32"
+                   : (subtype == MFVideoFormat_NV12)   ? L"NV12"
+                   : (subtype == MFVideoFormat_YUY2)   ? L"YUY2"
+                   : (subtype == MFVideoFormat_Y210)   ? L"Y210"
+                   : (subtype == MFVideoFormat_ARGB32) ? L"ARGB32"
                                                        : L"?";
         };
 
         auto subtypeBitDepthW = [](const GUID &subtype) -> const wchar_t *
         {
             return (subtype == MFVideoFormat_P010 || subtype == MFVideoFormat_Y210) ? L"10-bit"
-                                                                                     : L"8-bit";
+                                                                                    : L"8-bit";
         };
 
         const wchar_t *fmtName = subtypeNameW(osdSubtype);
@@ -3214,6 +3488,7 @@ void WinMFProvider::loop()
 
         if (pipeline_->preview_enabled_)
         {
+            pipeline_->set_source_bit_depth(pixfmt_bitdepth(mfsub_to_gcap(cur_subtype_)));
             if (ensure_preview_swapchain(cur_w_, cur_h_))
             {
                 present_preview();
@@ -3375,7 +3650,7 @@ bool WinMFProvider::ensure_compute_shader()
     if (FAILED(hr))
     {
         if (err)
-            OutputDebugStringA((const char *)err->GetBufferPointer());
+            gcap_log_debug((const char *)err->GetBufferPointer());
         MDBG("DXGI: D3DCompile(g_cs_nv12) failed", hr);
         return false;
     }
@@ -3512,7 +3787,39 @@ bool WinMFProvider::setPreview(const gcap_preview_desc_t &desc)
 {
     if (!pipeline_)
         pipeline_ = std::make_unique<SharedScenePipeline>();
+    pipeline_->set_source_bit_depth(pixfmt_bitdepth(mfsub_to_gcap(cur_subtype_)));
     return pipeline_->configurePreview(desc);
+}
+
+bool WinMFProvider::exportPreviewSceneRgb10(const char *basePathUtf8, int rawFlags, bool exportTiff, bool exportStats, bool exportGigabyteRaw)
+{
+    if (!pipeline_ || !basePathUtf8 || !*basePathUtf8)
+        return false;
+    wchar_t wpath[1024] = {};
+    if (MultiByteToWideChar(CP_UTF8, 0, basePathUtf8, -1, wpath, 1024) <= 0)
+        return false;
+    return pipeline_->export_scene_rgb10(wpath, rawFlags, exportTiff, exportStats, exportGigabyteRaw);
+}
+
+
+bool WinMFProvider::getRecordingStats(gcap_recording_stats_t &out)
+{
+    std::memset(&out, 0, sizeof(out));
+    std::lock_guard<std::mutex> lock(recorderMutex_);
+    out.width = cur_w_;
+    out.height = cur_h_;
+    out.fps_num = cur_fps_num_ > 0 ? cur_fps_num_ : (profile_.fps_num > 0 ? profile_.fps_num : 30);
+    out.fps_den = cur_fps_den_ > 0 ? cur_fps_den_ : (profile_.fps_den > 0 ? profile_.fps_den : 1);
+    out.input_pixfmt = mfsub_to_gcap(cur_subtype_);
+    out.output_bit_depth = (out.input_pixfmt == GCAP_FMT_P010) ? 10 : 8;
+    strcpy_s(out.encoder_name, (out.output_bit_depth >= 10) ? "Media Foundation HEVC / H.265" : "Media Foundation H.264 / AVC");
+    strcpy_s(out.muxer_name, "MP4 / Media Foundation Sink Writer");
+    if (recorder_)
+    {
+        out.frames_written = recorder_->videoWritten;
+        out.frames_dropped = recorder_->videoDropped;
+    }
+    return true;
 }
 
 void WinMFProvider::release_preview_swapchain()

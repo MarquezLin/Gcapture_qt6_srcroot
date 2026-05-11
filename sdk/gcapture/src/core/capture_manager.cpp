@@ -1,5 +1,6 @@
 #include "capture_manager.h"
 #include <cstring>
+#include "logging.h"
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -15,10 +16,7 @@
 
 static void cmDebug(const char *msg)
 {
-#ifdef _WIN32
-    OutputDebugStringA(msg);
-#endif
-    std::fputs(msg, stderr);
+    gcap_log_debug(msg);
 }
 
 enum class Backend
@@ -315,6 +313,10 @@ gcap_status_t CaptureManager::startRecording(const char *pathUtf8)
     if (auto *p = dynamic_cast<WinMFProvider *>(provider_.get()))
         return p->startRecording(pathUtf8);
 #endif
+#ifdef GCAP_WIN_DSHOW
+    if (auto *p = dynamic_cast<DShowProvider *>(provider_.get()))
+        return p->startRecording(pathUtf8);
+#endif
     return GCAP_ENOTSUP;
 }
 
@@ -327,6 +329,10 @@ gcap_status_t CaptureManager::stopRecording()
     if (auto *p = dynamic_cast<WinMFProvider *>(provider_.get()))
         return p->stopRecording();
 #endif
+#ifdef GCAP_WIN_DSHOW
+    if (auto *p = dynamic_cast<DShowProvider *>(provider_.get()))
+        return p->stopRecording();
+#endif
     return GCAP_ENOTSUP;
 }
 
@@ -337,6 +343,10 @@ gcap_status_t CaptureManager::setRecordingAudioDevice(const char *deviceIdUtf8)
 
 #ifdef GCAP_WIN_MF
     if (auto *p = dynamic_cast<WinMFProvider *>(provider_.get()))
+        return p->setRecordingAudioDevice(deviceIdUtf8);
+#endif
+#ifdef GCAP_WIN_DSHOW
+    if (auto *p = dynamic_cast<DShowProvider *>(provider_.get()))
         return p->setRecordingAudioDevice(deviceIdUtf8);
 #endif
     (void)deviceIdUtf8;
@@ -383,11 +393,34 @@ gcap_status_t CaptureManager::setProcessing(const gcap_processing_opts_t &opts)
     return provider_->setProcessing(opts) ? GCAP_OK : GCAP_ENOTSUP;
 }
 
+gcap_status_t CaptureManager::getProcAmp(gcap_procamp_t &out)
+{
+    memset(&out, 0, sizeof(out));
+    if (!provider_)
+        return GCAP_ENOTSUP;
+    return provider_->getProcAmp(out) ? GCAP_OK : GCAP_ENOTSUP;
+}
+
+gcap_status_t CaptureManager::getProcAmpCaps(gcap_procamp_caps_t &out)
+{
+    memset(&out, 0, sizeof(out));
+    if (!provider_)
+        return GCAP_ENOTSUP;
+    return provider_->getProcAmpCaps(out) ? GCAP_OK : GCAP_ENOTSUP;
+}
+
 gcap_status_t CaptureManager::setProcAmp(const gcap_procamp_t &p)
 {
     if (!provider_)
         return GCAP_ENOTSUP;
     return provider_->setProcAmp(p) ? GCAP_OK : GCAP_ENOTSUP;
+}
+
+gcap_status_t CaptureManager::resetProcAmp()
+{
+    if (!provider_)
+        return GCAP_ENOTSUP;
+    return provider_->resetProcAmp() ? GCAP_OK : GCAP_ENOTSUP;
 }
 
 gcap_status_t CaptureManager::setPreview(const gcap_preview_desc_t &desc)
@@ -398,6 +431,20 @@ gcap_status_t CaptureManager::setPreview(const gcap_preview_desc_t &desc)
         return GCAP_ESTATE;
 
     return provider_->setPreview(desc) ? GCAP_OK : GCAP_ENOTSUP;
+}
+
+gcap_status_t CaptureManager::exportPreviewSceneRgb10(const char *basePathUtf8, int rawFlags, bool exportTiff, bool exportStats, bool exportGigabyteRaw)
+{
+    if (!provider_ || !basePathUtf8 || !*basePathUtf8)
+        return GCAP_EINVAL;
+    return provider_->exportPreviewSceneRgb10(basePathUtf8, rawFlags, exportTiff, exportStats, exportGigabyteRaw) ? GCAP_OK : GCAP_ENOTSUP;
+}
+
+gcap_status_t CaptureManager::getRecordingStats(gcap_recording_stats_t &out)
+{
+    if (!provider_)
+        return GCAP_ENOTSUP;
+    return provider_->getRecordingStats(out) ? GCAP_OK : GCAP_ENOTSUP;
 }
 
 int CaptureManager::getActiveBackendInt() const

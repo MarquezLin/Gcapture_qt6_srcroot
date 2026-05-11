@@ -99,15 +99,43 @@ struct ICaptureProvider
     }
 
     // --- ProcAmp ---
+    virtual bool getProcAmp(gcap_procamp_t &out)
+    {
+        (void)out;
+        return false;
+    }
+    virtual bool getProcAmpCaps(gcap_procamp_caps_t &out)
+    {
+        (void)out;
+        return false;
+    }
     virtual bool setProcAmp(const gcap_procamp_t &p)
     {
         (void)p;
+        return false;
+    }
+    virtual bool resetProcAmp()
+    {
         return false;
     }
 
     virtual bool setPreview(const gcap_preview_desc_t &desc)
     {
         (void)desc;
+        return false;
+    }
+    virtual bool exportPreviewSceneRgb10(const char *basePathUtf8, int rawFlags, bool exportTiff, bool exportStats, bool exportGigabyteRaw)
+    {
+        (void)basePathUtf8;
+        (void)rawFlags;
+        (void)exportTiff;
+        (void)exportStats;
+        (void)exportGigabyteRaw;
+        return false;
+    }
+    virtual bool getRecordingStats(gcap_recording_stats_t &out)
+    {
+        (void)out;
         return false;
     }
 };
@@ -141,8 +169,13 @@ public:
     gcap_status_t getSignalStatus(gcap_signal_status_t &out);
     gcap_status_t getRuntimeInfo(gcap_runtime_info_t &out);
     gcap_status_t setProcessing(const gcap_processing_opts_t &opts);
+    gcap_status_t getProcAmp(gcap_procamp_t &out);
+    gcap_status_t getProcAmpCaps(gcap_procamp_caps_t &out);
     gcap_status_t setProcAmp(const gcap_procamp_t &p);
+    gcap_status_t resetProcAmp();
     gcap_status_t setPreview(const gcap_preview_desc_t &desc);
+    gcap_status_t exportPreviewSceneRgb10(const char *basePathUtf8, int rawFlags, bool exportTiff, bool exportStats, bool exportGigabyteRaw);
+    gcap_status_t getRecordingStats(gcap_recording_stats_t &out);
     int getActiveBackendInt() const;
 
     static void setBackendInt(int v);

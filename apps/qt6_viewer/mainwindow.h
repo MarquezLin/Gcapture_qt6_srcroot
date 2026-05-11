@@ -58,10 +58,10 @@ private slots:
     void onOpenLogFolder();
     void onOpenRecordFolder();
     void onOpenSnapshot();
+    void onOpenGigabyteRaw();
     void onShowInputInfo();
     void onShowDisplayInfo();
     void onSnapshot();
-    void onOpenVendorPropertyPageTest();
     void onOpenTiffAnalyze();
 
     void on_btnPreview_clicked();
@@ -116,11 +116,12 @@ private:
     DisplayOutputInfo displayInfo_;
     previewwindow *previewWindow_ = nullptr;
     std::unique_ptr<AiModuleLoader> aiModule_;
+    previewwindow *rawPreviewWindow_ = nullptr;
     class TiffAnalysisDialog *tiffAnalysisDlg_ = nullptr;
     TiffBitDepthReport lastTiffReport_{};
 
     qint64 lastPropsQueryMs_ = 0;
-    qint64 lastPreviewPushMs_ = 0;
+    int cachedDeviceCapsBackend_ = -1;
     int cachedDeviceCapsIndex_ = -1;
     QStringList cachedSupportedFormats_;
     QStringList cachedPropertyPages_;
@@ -134,7 +135,10 @@ private:
     QString lastRuntimeStatusText_;
     bool suppressAuxDialogRefresh_ = false;
     bool openingTiffDialog_ = false;
+    QString lastPixelFormatWarningKey_;
+    bool initialPreviewSizeApplied_ = false;
     void updateRuntimeStatusUi();
+    void applyInitialPreviewSizeFromSource(int width, int height);
     int currentDeviceIndex() const;
     QString currentDeviceText() const;
     QString currentAudioInfoText() const;
@@ -145,6 +149,7 @@ private:
     void refreshCaptureDeviceProps(bool throttleDeviceProps);
     void ensureDeviceCapabilityCache(int deviceIndex);
     void invalidateDeviceCapabilityCache();
+    void updateCapabilityLabel();
     void refreshCaptureInfoFromSdkAndRuntime(bool throttleDeviceProps);
     void refreshDisplayInfoFromFrame(const QImage &img);
     void refreshDisplayInfoFromCurrentState();
@@ -155,6 +160,12 @@ private:
     void setupDebugDock();
     void setupProcAmpAction();
     void setupBackendControls();
+    void setupPreviewBitDepthControls();
+    int selectedPreviewBitDepthMode() const;
+    QString selectedPreviewBitDepthText() const;
+    void applyPreviewSettingsToActiveSession();
+    void refreshPixelFormatOptions(bool showFailurePrompt = false);
+    void notifyPixelFormatEnumerationFailure(int backend);
     void initializeDeviceList();
     void initializeGpuList();
     void setupConnections();
@@ -175,7 +186,9 @@ private:
     void refreshFrameDependentUi(const QImage &img);
     void logFramePacketIfNeeded(const gcap_frame_packet_t &pkt);
     QString buildSnapshotPath() const;
-    bool saveSnapshotImage(QString *outPath);
+    QString buildSnapshotBasePath() const;
+    bool saveSnapshotImage(QString *outPath, const QString &fullPath = QString());
+    bool saveSceneExports(const QString &basePath, gcap_snapshot_export_result_t *result);
 
 signals:
     void sigFrame(const QImage &);

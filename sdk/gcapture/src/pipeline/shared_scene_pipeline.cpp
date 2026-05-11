@@ -1,4 +1,5 @@
 #include <dxgi1_2.h>
+#include "../core/logging.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -10,45 +11,60 @@
 #include <cstdio>
 #include <chrono>
 #include <cstring>
+#include <vector>
+#include <fstream>
+#include <algorithm>
+#include <cmath>
+#include <sstream>
+#include <filesystem>
+#include <wincodec.h>
+#include <DirectXMath.h>
+#include <DirectXPackedVector.h>
 
 static void SSP_DBG(const char *stage, HRESULT hr)
 {
     char buf[256] = {};
     std::snprintf(buf, sizeof(buf), "[SharedScene] %s : hr=0x%lx\n",
                   stage ? stage : "(null)", (unsigned long)hr);
-    ::OutputDebugStringA(buf);
+    gcap_log_debug(buf);
 }
 
 using Microsoft::WRL::ComPtr;
 
 static inline uint16_t normalize_y210_word_for_upload(uint16_t v)
 {
-    const uint16_t low10 = static_cast<uint16_t>(v & 0x03FFu);
-    const uint16_t high10 = static_cast<uint16_t>((v >> 6) & 0x03FFu);
-    if (low10 != 0)
-        return low10;
-    return high10;
+    // Y210 stores each 10-bit component left-aligned in a 16-bit WORD.
+    // Bits [15:6] are valid, bits [5:0] are padding.
+    return static_cast<uint16_t>((v >> 6) & 0x03FFu);
 }
 
 static const char *ss_dxgi_format_name(DXGI_FORMAT fmt)
 {
     switch (fmt)
     {
-    case DXGI_FORMAT_UNKNOWN: return "UNKNOWN";
-    case DXGI_FORMAT_B8G8R8A8_UNORM: return "B8G8R8A8_UNORM";
-    case DXGI_FORMAT_R10G10B10A2_UNORM: return "R10G10B10A2_UNORM";
-    case DXGI_FORMAT_R16G16B16A16_FLOAT: return "R16G16B16A16_FLOAT";
-    case DXGI_FORMAT_NV12: return "NV12";
-    case DXGI_FORMAT_P010: return "P010";
-    default: return "OTHER";
+    case DXGI_FORMAT_UNKNOWN:
+        return "UNKNOWN";
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+        return "B8G8R8A8_UNORM";
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+        return "R10G10B10A2_UNORM";
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        return "R16G16B16A16_FLOAT";
+    case DXGI_FORMAT_NV12:
+        return "NV12";
+    case DXGI_FORMAT_P010:
+        return "P010";
+    default:
+        return "OTHER";
     }
 }
 
 static void ssp_log_text(const char *msg)
 {
-    if (!msg) return;
-    ::OutputDebugStringA(msg);
-    ::OutputDebugStringA("\n");
+    if (!msg)
+        return;
+    gcap_log_debug(msg);
+    gcap_log_debug("\n");
 }
 
 static ComPtr<ID3D11ShaderResourceView> createSRV_NV12(ID3D11Device *dev, ID3D11Texture2D *tex, bool uv)
@@ -60,6 +76,22 @@ static ComPtr<ID3D11ShaderResourceView> createSRV_NV12(ID3D11Device *dev, ID3D11
     d.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     d.Texture2D.MipLevels = 1;
     d.Format = uv ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R8_UNORM;
+
+    ComPtr<ID3D11ShaderResourceView> s;
+    if (FAILED(dev->CreateShaderResourceView(tex, &d, &s)))
+        return {};
+    return s;
+}
+
+static ComPtr<ID3D11ShaderResourceView> createSRV_P010(ID3D11Device *dev, ID3D11Texture2D *tex, bool uv)
+{
+    if (!dev || !tex)
+        return {};
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC d{};
+    d.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    d.Texture2D.MipLevels = 1;
+    d.Format = uv ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R16_UNORM;
 
     ComPtr<ID3D11ShaderResourceView> s;
     if (FAILED(dev->CreateShaderResourceView(tex, &d, &s)))
@@ -657,6 +689,7 @@ void SharedScenePipeline::shutdown()
     rtv_rgba_.Reset();
     rt_rgba_.Reset();
     rt_stage_.Reset();
+    rt_scene_stage_fp16_.Reset();
     samp_.Reset();
     vb_.Reset();
     il_.Reset();
@@ -678,12 +711,44 @@ void SharedScenePipeline::shutdown()
 
 bool SharedScenePipeline::configurePreview(const gcap_preview_desc_t &desc)
 {
+    int requestedMode = desc.swapchain_10bit;
+    if (requestedMode != GCAP_PREVIEW_BITDEPTH_8BIT &&
+        requestedMode != GCAP_PREVIEW_BITDEPTH_10BIT &&
+        requestedMode != GCAP_PREVIEW_BITDEPTH_AUTO)
+    {
+        requestedMode = GCAP_PREVIEW_BITDEPTH_AUTO;
+    }
+
+    const bool modeChanged = (preview_swapchain_mode_ != requestedMode);
+    const bool hwndChanged = (preview_hwnd_ != desc.hwnd);
+    const bool enabledChanged = (preview_enabled_ != (desc.enable_preview != 0));
+
     preview_hwnd_ = desc.hwnd;
     preview_enabled_ = (desc.enable_preview != 0);
     preview_use_fp16_ = (desc.use_fp16_pipeline != 0);
-    preview_swapchain_10bit_ = (desc.swapchain_10bit != 0);
-    release_preview_swapchain();
+    preview_swapchain_mode_ = requestedMode;
+
+    if (modeChanged || hwndChanged || enabledChanged)
+        release_preview_swapchain();
+
     return true;
+}
+
+void SharedScenePipeline::set_source_bit_depth(int bits)
+{
+    if (bits != 8 && bits != 10 && bits != 12 && bits != 16)
+        bits = 0;
+
+    const int oldEffectiveMode = (preview_swapchain_mode_ == GCAP_PREVIEW_BITDEPTH_AUTO)
+                                     ? ((preview_source_bit_depth_ >= 10) ? GCAP_PREVIEW_BITDEPTH_10BIT : GCAP_PREVIEW_BITDEPTH_8BIT)
+                                     : preview_swapchain_mode_;
+    const int newEffectiveMode = (preview_swapchain_mode_ == GCAP_PREVIEW_BITDEPTH_AUTO)
+                                     ? ((bits >= 10) ? GCAP_PREVIEW_BITDEPTH_10BIT : GCAP_PREVIEW_BITDEPTH_8BIT)
+                                     : preview_swapchain_mode_;
+
+    preview_source_bit_depth_ = bits;
+    if (oldEffectiveMode != newEffectiveMode)
+        release_preview_swapchain();
 }
 
 bool SharedScenePipeline::create_shaders_and_states()
@@ -805,7 +870,7 @@ bool SharedScenePipeline::ensure_rt_and_pipeline(int w, int h)
                                rt_scene_fp16_ && rtv_scene_fp16_ && srv_scene_fp16_ &&
                                rt_rgba_ && rtv_rgba_ && srv_rgba_ &&
                                overlay_rgba_ && overlay_rtv_ && overlay_srv_ &&
-                               rt_stage_ && d2d_bitmap_rt_;
+                               rt_stage_ && rt_scene_stage_fp16_ && d2d_bitmap_rt_;
 
     if (hasAllTargets && rt_w_ == w && rt_h_ == h)
     {
@@ -837,6 +902,7 @@ bool SharedScenePipeline::ensure_rt_and_pipeline(int w, int h)
     overlay_rtv_.Reset();
     overlay_srv_.Reset();
     rt_stage_.Reset();
+    rt_scene_stage_fp16_.Reset();
     d2d_bitmap_rt_.Reset();
 
     // 1) High precision intermediate target
@@ -895,6 +961,10 @@ bool SharedScenePipeline::ensure_rt_and_pipeline(int w, int h)
     td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     td.Usage = D3D11_USAGE_STAGING;
     if (FAILED(d3d_->CreateTexture2D(&td, nullptr, &rt_stage_)))
+        return false;
+
+    td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (FAILED(d3d_->CreateTexture2D(&td, nullptr, &rt_scene_stage_fp16_)))
         return false;
 
     // 6) D2D target now stays on dedicated overlay texture, not the final preview/readback surface
@@ -1120,6 +1190,45 @@ bool SharedScenePipeline::upload_argb_frame(const void *data, int frame_w, int f
     return true;
 }
 
+bool SharedScenePipeline::render_uploaded_argb_to_fp16(int frame_w, int frame_h)
+{
+    if (!ctx_ || !vs_ || !il_ || !vb_ || !rtv_fp16_ || !srv_rgba_ || !ps_rgba8_to_preview_ || frame_w <= 0 || frame_h <= 0)
+        return false;
+
+    UINT stride = sizeof(float) * 4, offset = 0;
+    ID3D11Buffer *pVB = vb_.Get();
+    ctx_->IASetVertexBuffers(0, 1, &pVB, &stride, &offset);
+    ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx_->IASetInputLayout(il_.Get());
+
+    ctx_->VSSetShader(vs_.Get(), nullptr, 0);
+    ctx_->PSSetShader(ps_rgba8_to_preview_.Get(), nullptr, 0);
+
+    D3D11_VIEWPORT vp{};
+    vp.TopLeftX = 0.0f;
+    vp.TopLeftY = 0.0f;
+    vp.Width = static_cast<FLOAT>(frame_w);
+    vp.Height = static_cast<FLOAT>(frame_h);
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    ctx_->RSSetViewports(1, &vp);
+
+    ID3D11RenderTargetView *rtv = rtv_fp16_.Get();
+    ctx_->OMSetRenderTargets(1, &rtv, nullptr);
+    const float clear[4] = {0, 0, 0, 1};
+    ctx_->ClearRenderTargetView(rtv_fp16_.Get(), clear);
+
+    ID3D11ShaderResourceView *srv = srv_rgba_.Get();
+    ctx_->PSSetShaderResources(0, 1, &srv);
+    ID3D11SamplerState *ss = samp_.Get();
+    ctx_->PSSetSamplers(0, 1, &ss);
+    ctx_->Draw(6, 0);
+
+    ID3D11ShaderResourceView *nullSrv = nullptr;
+    ctx_->PSSetShaderResources(0, 1, &nullSrv);
+    return true;
+}
+
 bool SharedScenePipeline::upload_nv12_frame(const uint8_t *y, int stride_y, const uint8_t *uv, int stride_uv, int frame_w, int frame_h)
 {
     if (!d3d_ || !ctx_ || !y || !uv || frame_w <= 0 || frame_h <= 0 || stride_y <= 0 || stride_uv <= 0)
@@ -1163,6 +1272,54 @@ bool SharedScenePipeline::upload_nv12_frame(const uint8_t *y, int stride_y, cons
     uint8_t *dst_uv = dst + (size_t)m.RowPitch * (size_t)frame_h;
     for (int row = 0; row < frame_h / 2; ++row)
         std::memcpy(dst_uv + (size_t)row * m.RowPitch, uv + (size_t)row * stride_uv, (size_t)frame_w);
+
+    ctx_->Unmap(upload_nv12_.Get(), 0);
+    return true;
+}
+
+bool SharedScenePipeline::upload_p010_frame(const uint8_t *y, int stride_y, const uint8_t *uv, int stride_uv, int frame_w, int frame_h)
+{
+    if (!ctx_ || !d3d_ || !y || !uv || frame_w <= 0 || frame_h <= 0)
+        return false;
+
+    if (!upload_nv12_)
+    {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = (UINT)frame_w;
+        td.Height = (UINT)frame_h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_P010;
+        td.SampleDesc = {1, 0};
+        td.Usage = D3D11_USAGE_DYNAMIC;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(d3d_->CreateTexture2D(&td, nullptr, &upload_nv12_)))
+            return false;
+    }
+    else
+    {
+        D3D11_TEXTURE2D_DESC td{};
+        upload_nv12_->GetDesc(&td);
+        if ((int)td.Width != frame_w || (int)td.Height != frame_h || td.Format != DXGI_FORMAT_P010)
+        {
+            upload_nv12_.Reset();
+            return upload_p010_frame(y, stride_y, uv, stride_uv, frame_w, frame_h);
+        }
+    }
+
+    D3D11_MAPPED_SUBRESOURCE m{};
+    HRESULT hr = ctx_->Map(upload_nv12_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m);
+    if (FAILED(hr))
+        return false;
+
+    uint8_t *dstY = reinterpret_cast<uint8_t *>(m.pData);
+    for (int r = 0; r < frame_h; ++r)
+        std::memcpy(dstY + (size_t)r * m.RowPitch, y + (size_t)r * stride_y, (size_t)frame_w * 2u);
+
+    uint8_t *dstUV = dstY + (size_t)m.RowPitch * (size_t)frame_h;
+    for (int r = 0; r < frame_h / 2; ++r)
+        std::memcpy(dstUV + (size_t)r * m.RowPitch, uv + (size_t)r * stride_uv, (size_t)frame_w * 2u);
 
     ctx_->Unmap(upload_nv12_.Get(), 0);
     return true;
@@ -1214,7 +1371,6 @@ bool SharedScenePipeline::upload_yuy2_frame(const uint8_t *data, int src_stride,
 
     ctx_->Unmap(upload_yuy2_packed_.Get(), 0);
     return true;
-
 }
 
 bool SharedScenePipeline::upload_y210_frame(const uint8_t *data, int src_stride, int frame_w, int frame_h)
@@ -1269,9 +1425,9 @@ bool SharedScenePipeline::upload_y210_frame(const uint8_t *data, int src_stride,
         {
             const int srcX = x * 4;
             const uint16_t Y0 = normalize_y210_word_for_upload(src16[srcX + 0]);
-            const uint16_t U  = normalize_y210_word_for_upload(src16[srcX + 1]);
+            const uint16_t U = normalize_y210_word_for_upload(src16[srcX + 1]);
             const uint16_t Y1 = (srcX + 2 < rowWords) ? normalize_y210_word_for_upload(src16[srcX + 2]) : Y0;
-            const uint16_t V  = (srcX + 3 < rowWords) ? normalize_y210_word_for_upload(src16[srcX + 3]) : U;
+            const uint16_t V = (srcX + 3 < rowWords) ? normalize_y210_word_for_upload(src16[srcX + 3]) : U;
 
             uint16_t *d4 = dst16 + x * 4;
             d4[0] = Y0;
@@ -1299,6 +1455,16 @@ bool SharedScenePipeline::render_uploaded_yuv_to_fp16(gcap_pixfmt_t fmt, int fra
         srv0 = createSRV_NV12(d3d_, upload_nv12_.Get(), false);
         srv1 = createSRV_NV12(d3d_, upload_nv12_.Get(), true);
         ps = ps_nv12_.Get();
+        if (!srv0 || !srv1 || !ps)
+            return false;
+    }
+    else if (fmt == GCAP_FMT_P010)
+    {
+        if (!upload_nv12_)
+            return false;
+        srv0 = createSRV_P010(d3d_, upload_nv12_.Get(), false);
+        srv1 = createSRV_P010(d3d_, upload_nv12_.Get(), true);
+        ps = ps_p010_.Get();
         if (!srv0 || !srv1 || !ps)
             return false;
     }
@@ -1395,7 +1561,7 @@ bool SharedScenePipeline::render_uploaded_yuv_to_fp16(gcap_pixfmt_t fmt, int fra
     const float clear[4] = {0, 0, 0, 1};
     ctx_->ClearRenderTargetView(rtv_fp16_.Get(), clear);
 
-    if (fmt == GCAP_FMT_NV12)
+    if (fmt == GCAP_FMT_NV12 || fmt == GCAP_FMT_P010)
     {
         ID3D11ShaderResourceView *srvs[2] = {srv0.Get(), srv1.Get()};
         ctx_->PSSetShaderResources(0, 2, srvs);
@@ -1412,7 +1578,7 @@ bool SharedScenePipeline::render_uploaded_yuv_to_fp16(gcap_pixfmt_t fmt, int fra
     ctx_->PSSetSamplers(0, 1, &ss);
     ctx_->Draw(6, 0);
 
-    if (fmt == GCAP_FMT_NV12)
+    if (fmt == GCAP_FMT_NV12 || fmt == GCAP_FMT_P010)
     {
         ID3D11ShaderResourceView *nulls[2] = {nullptr, nullptr};
         ctx_->PSSetShaderResources(0, 2, nulls);
@@ -1424,6 +1590,382 @@ bool SharedScenePipeline::render_uploaded_yuv_to_fp16(gcap_pixfmt_t fmt, int fra
     }
 
     return true;
+}
+
+namespace
+{
+
+    static inline uint16_t ssp_float_to_10bit(float v)
+    {
+        if (v < 0.0f)
+            v = 0.0f;
+        if (v > 1.0f)
+            v = 1.0f;
+        return static_cast<uint16_t>(std::lround(v * 1023.0f));
+    }
+
+    static inline uint16_t ssp_expand_10_to_16(uint16_t v10)
+    {
+        v10 = static_cast<uint16_t>(std::min<uint16_t>(v10, 1023u));
+        return static_cast<uint16_t>((v10 << 6) | (v10 >> 4));
+    }
+
+    static inline uint8_t ssp_float_to_8bit(float v)
+    {
+        if (v < 0.0f)
+            v = 0.0f;
+        if (v > 1.0f)
+            v = 1.0f;
+        return static_cast<uint8_t>(std::lround(v * 255.0f));
+    }
+
+    static bool ssp_write_gigabyte_raw_file(const std::wstring &path,
+                                            int w,
+                                            int h,
+                                            const char *format,
+                                            int sourceBitDepth,
+                                            const void *payload,
+                                            size_t payloadBytes)
+    {
+        if (path.empty() || !format || !*format || !payload || payloadBytes == 0)
+            return false;
+
+        char header[GCAP_GIGABYTE_RAW_HEADER_SIZE] = {};
+        std::snprintf(header, sizeof(header),
+                      "GIGABYTE_RAW\n"
+                      "header_size=%d\n"
+                      "Width=%d\n"
+                      "Height=%d\n"
+                      "Format=%s\n"
+                      "SourceBitDepth=%d\n",
+                      GCAP_GIGABYTE_RAW_HEADER_SIZE,
+                      w,
+                      h,
+                      format,
+                      sourceBitDepth);
+
+        std::ofstream ofs(std::filesystem::path(path), std::ios::binary);
+        if (!ofs)
+            return false;
+        ofs.write(header, static_cast<std::streamsize>(sizeof(header)));
+        ofs.write(reinterpret_cast<const char *>(payload), static_cast<std::streamsize>(payloadBytes));
+        return ofs.good();
+    }
+
+    static bool ssp_write_fp16_gigabyte_raw(const std::wstring &path, int w, int h, int sourceBitDepth, const std::vector<uint16_t> &rgba16f)
+    {
+        if (w <= 0 || h <= 0 || rgba16f.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 4u)
+            return false;
+        const size_t payloadBytes = rgba16f.size() * sizeof(uint16_t);
+        return ssp_write_gigabyte_raw_file(path, w, h, "RGBA16F", sourceBitDepth, rgba16f.data(), payloadBytes);
+    }
+
+    static bool ssp_write_rgb10_gigabyte_raw(const std::wstring &path, int w, int h, int sourceBitDepth, const std::vector<uint16_t> &rgb10)
+    {
+        if (w <= 0 || h <= 0 || rgb10.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 3u)
+            return false;
+        const size_t payloadBytes = rgb10.size() * sizeof(uint16_t);
+        return ssp_write_gigabyte_raw_file(path, w, h, "RGB10_U16", sourceBitDepth, rgb10.data(), payloadBytes);
+    }
+
+    static bool ssp_write_bgra8_gigabyte_raw(const std::wstring &path, int w, int h, int sourceBitDepth, const std::vector<uint8_t> &bgra8)
+    {
+        if (w <= 0 || h <= 0 || bgra8.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 4u)
+            return false;
+        return ssp_write_gigabyte_raw_file(path, w, h, "BGRA8", sourceBitDepth, bgra8.data(), bgra8.size());
+    }
+
+    static bool ssp_write_abgr2101010_gigabyte_raw(const std::wstring &path, int w, int h, int sourceBitDepth, const std::vector<uint32_t> &abgr2101010)
+    {
+        if (w <= 0 || h <= 0 || abgr2101010.size() < static_cast<size_t>(w) * static_cast<size_t>(h))
+            return false;
+        const size_t payloadBytes = abgr2101010.size() * sizeof(uint32_t);
+        return ssp_write_gigabyte_raw_file(path, w, h, "ABGR2101010", sourceBitDepth, abgr2101010.data(), payloadBytes);
+    }
+
+    static bool ssp_write_rgba16_expanded_gigabyte_raw(const std::wstring &path, int w, int h, int sourceBitDepth, const std::vector<uint16_t> &rgb10)
+    {
+        if (w <= 0 || h <= 0 || rgb10.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 3u)
+            return false;
+
+        std::vector<uint16_t> rgba;
+        const size_t pixelCount = static_cast<size_t>(w) * static_cast<size_t>(h);
+        rgba.resize(pixelCount * 4u);
+        for (size_t i = 0; i < pixelCount; ++i)
+        {
+            rgba[i * 4u + 0u] = ssp_expand_10_to_16(rgb10[i * 3u + 0u]);
+            rgba[i * 4u + 1u] = ssp_expand_10_to_16(rgb10[i * 3u + 1u]);
+            rgba[i * 4u + 2u] = ssp_expand_10_to_16(rgb10[i * 3u + 2u]);
+            rgba[i * 4u + 3u] = 0xFFFFu;
+        }
+
+        const size_t payloadBytes = rgba.size() * sizeof(uint16_t);
+        return ssp_write_gigabyte_raw_file(path, w, h, "RGBA16", sourceBitDepth, rgba.data(), payloadBytes);
+    }
+
+    static bool ssp_write_fp16_raw(const std::wstring &path, int w, int h, const std::vector<uint16_t> &rgba16f)
+    {
+        if (w <= 0 || h <= 0 || rgba16f.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 4u)
+            return false;
+
+        // No header. Payload: R16F G16F B16F A16F, little-endian.
+        std::ofstream ofs(std::filesystem::path(path), std::ios::binary);
+        if (!ofs)
+            return false;
+        ofs.write(reinterpret_cast<const char *>(rgba16f.data()), static_cast<std::streamsize>(rgba16f.size() * sizeof(uint16_t)));
+        return ofs.good();
+    }
+
+    static bool ssp_write_rgb10_raw_value(const std::wstring &path, int w, int h, const std::vector<uint16_t> &rgb10)
+    {
+        if (w <= 0 || h <= 0 || rgb10.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 3u)
+            return false;
+
+        // No header. Payload: R16 G16 B16, little-endian, valid value 0..1023.
+        std::ofstream ofs(std::filesystem::path(path), std::ios::binary);
+        if (!ofs)
+            return false;
+        ofs.write(reinterpret_cast<const char *>(rgb10.data()), static_cast<std::streamsize>(rgb10.size() * sizeof(uint16_t)));
+        return ofs.good();
+    }
+
+    static bool ssp_write_bgra8_raw_value(const std::wstring &path, int w, int h, const std::vector<uint8_t> &bgra8)
+    {
+        if (w <= 0 || h <= 0 || bgra8.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 4u)
+            return false;
+
+        // No header. Payload: B8 G8 R8 A8, 4 bytes per pixel.
+        // This matches DXGI_FORMAT_B8G8R8A8_UNORM preview backbuffer layout.
+        std::ofstream ofs(std::filesystem::path(path), std::ios::binary);
+        if (!ofs)
+            return false;
+        ofs.write(reinterpret_cast<const char *>(bgra8.data()), static_cast<std::streamsize>(bgra8.size()));
+        return ofs.good();
+    }
+
+    static bool ssp_write_rgba8_raw_value(const std::wstring &path, int w, int h, const std::vector<uint8_t> &bgra8)
+    {
+        if (w <= 0 || h <= 0 || bgra8.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 4u)
+            return false;
+
+        std::vector<uint8_t> rgba8;
+        const size_t pixelCount = static_cast<size_t>(w) * static_cast<size_t>(h);
+        rgba8.resize(pixelCount * 4u);
+        for (size_t i = 0; i < pixelCount; ++i)
+        {
+            rgba8[i * 4u + 0u] = bgra8[i * 4u + 2u];
+            rgba8[i * 4u + 1u] = bgra8[i * 4u + 1u];
+            rgba8[i * 4u + 2u] = bgra8[i * 4u + 0u];
+            rgba8[i * 4u + 3u] = bgra8[i * 4u + 3u];
+        }
+
+        std::ofstream ofs(std::filesystem::path(path), std::ios::binary);
+        if (!ofs)
+            return false;
+        ofs.write(reinterpret_cast<const char *>(rgba8.data()), static_cast<std::streamsize>(rgba8.size()));
+        return ofs.good();
+    }
+
+    static bool ssp_write_abgr2101010_raw_value(const std::wstring &path, int w, int h, const std::vector<uint32_t> &abgr2101010)
+    {
+        if (w <= 0 || h <= 0 || abgr2101010.size() < static_cast<size_t>(w) * static_cast<size_t>(h))
+            return false;
+
+        // No header. Payload: 4 bytes per pixel, little-endian packed 10-bit RGB.
+        // This matches the preview backbuffer DXGI_FORMAT_R10G10B10A2_UNORM bit layout:
+        //   bits  0.. 9 = R, bits 10..19 = G, bits 20..29 = B, bits 30..31 = A.
+        // PixelViewer names the same low-to-high layout as ABGR_2101010 because
+        // reading the 32-bit word from high bits to low bits is A2 B10 G10 R10.
+        std::ofstream ofs(std::filesystem::path(path), std::ios::binary);
+        if (!ofs)
+            return false;
+        ofs.write(reinterpret_cast<const char *>(abgr2101010.data()), static_cast<std::streamsize>(abgr2101010.size() * sizeof(uint32_t)));
+        return ofs.good();
+    }
+
+    static bool ssp_write_rgba16_expanded_raw(const std::wstring &path, int w, int h, const std::vector<uint16_t> &rgb10)
+    {
+        if (w <= 0 || h <= 0 || rgb10.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 3u)
+            return false;
+
+        // No header. Payload: R16 G16 B16 A16, little-endian.
+        // RGB is expanded from 10-bit 0..1023 to 16-bit 0..65535 for RAW viewers.
+        std::vector<uint16_t> rgba;
+        const size_t pixelCount = static_cast<size_t>(w) * static_cast<size_t>(h);
+        rgba.resize(pixelCount * 4u);
+        for (size_t i = 0; i < pixelCount; ++i)
+        {
+            rgba[i * 4u + 0u] = ssp_expand_10_to_16(rgb10[i * 3u + 0u]);
+            rgba[i * 4u + 1u] = ssp_expand_10_to_16(rgb10[i * 3u + 1u]);
+            rgba[i * 4u + 2u] = ssp_expand_10_to_16(rgb10[i * 3u + 2u]);
+            rgba[i * 4u + 3u] = 0xFFFFu;
+        }
+
+        std::ofstream ofs(std::filesystem::path(path), std::ios::binary);
+        if (!ofs)
+            return false;
+        ofs.write(reinterpret_cast<const char *>(rgba.data()), static_cast<std::streamsize>(rgba.size() * sizeof(uint16_t)));
+        return ofs.good();
+    }
+
+    static bool ssp_write_rgb10_stats(const std::wstring &path, int w, int h, int sourceBitDepth, const std::vector<uint16_t> &rgb10)
+    {
+        if (rgb10.empty())
+            return false;
+        uint16_t minV[3] = {1023, 1023, 1023};
+        uint16_t maxV[3] = {0, 0, 0};
+        bool anyGt255 = false;
+        bool bins[3][1024] = {};
+        for (size_t i = 0; i + 2 < rgb10.size(); i += 3)
+        {
+            for (int c = 0; c < 3; ++c)
+            {
+                uint16_t v = rgb10[i + c];
+                minV[c] = (std::min)(minV[c], v);
+                maxV[c] = (std::max)(maxV[c], v);
+                if (v > 255)
+                    anyGt255 = true;
+                bins[c][v] = true;
+            }
+        }
+        int unique[3] = {0, 0, 0};
+        for (int c = 0; c < 3; ++c)
+            for (bool hit : bins[c])
+                if (hit)
+                    ++unique[c];
+        std::ofstream ofs{std::filesystem::path(path)};
+        if (!ofs)
+            return false;
+        ofs << "Width=" << w << "\n";
+        ofs << "Height=" << h << "\n";
+        ofs << "SourceBitDepth=" << sourceBitDepth << "\n";
+        ofs << "Files=_abgr2101010.raw, _gigabyte_abgr2101010.raw, _rgb10.raw, .tiff, .png, .stats.txt\n";
+        ofs << "NativeRAW=_abgr2101010.raw, DXGI R10G10B10A2 layout, little-endian uint32 per pixel\n";
+        ofs << "GigabyteRAW=_gigabyte_abgr2101010.raw, 128-byte ASCII GIGABYTE_RAW header + same native payload\n";
+        ofs << "HexRGB10=_rgb10.raw, little-endian uint16 R G B values per pixel, valid range 0..1023, no header\n";
+        ofs << "R min=" << minV[0] << " max=" << maxV[0] << " unique=" << unique[0] << "\n";
+        ofs << "G min=" << minV[1] << " max=" << maxV[1] << " unique=" << unique[1] << "\n";
+        ofs << "B min=" << minV[2] << " max=" << maxV[2] << " unique=" << unique[2] << "\n";
+        ofs << "Any value > 255=" << (anyGt255 ? "YES" : "NO") << "\n";
+        ofs << "MatchesPreviewSwapchain=DXGI_FORMAT_R10G10B10A2_UNORM via _abgr2101010.raw\n";
+        ofs << "ABGR2101010 raw is for PixelViewer: choose ABGR_2101010 + Little-Endian\n";
+        ofs << "DXGI bit layout=bits 0-9 R, 10-19 G, 20-29 B, 30-31 A; alpha fixed to 3\n";
+        return ofs.good();
+    }
+
+    static bool ssp_write_bgra8_stats(const std::wstring &path, int w, int h, int sourceBitDepth, const std::vector<uint8_t> &bgra8)
+    {
+        if (bgra8.empty())
+            return false;
+        uint8_t minV[3] = {255, 255, 255};
+        uint8_t maxV[3] = {0, 0, 0};
+        bool bins[3][256] = {};
+        for (size_t i = 0; i + 3 < bgra8.size(); i += 4)
+        {
+            const uint8_t r = bgra8[i + 2u];
+            const uint8_t g = bgra8[i + 1u];
+            const uint8_t b = bgra8[i + 0u];
+            const uint8_t v[3] = {r, g, b};
+            for (int c = 0; c < 3; ++c)
+            {
+                minV[c] = (std::min)(minV[c], v[c]);
+                maxV[c] = (std::max)(maxV[c], v[c]);
+                bins[c][v[c]] = true;
+            }
+        }
+        int unique[3] = {0, 0, 0};
+        for (int c = 0; c < 3; ++c)
+            for (bool hit : bins[c])
+                if (hit)
+                    ++unique[c];
+        std::ofstream ofs{std::filesystem::path(path)};
+        if (!ofs)
+            return false;
+        ofs << "Width=" << w << "\n";
+        ofs << "Height=" << h << "\n";
+        ofs << "SourceBitDepth=" << sourceBitDepth << "\n";
+        ofs << "Files=_bgra8.raw, _gigabyte_bgra8.raw, _rgba8.raw, .tiff, .png, .stats.txt\n";
+        ofs << "NativeRAW=_bgra8.raw, B8 G8 R8 A8 byte order, 4 bytes per pixel, no header\n";
+        ofs << "GigabyteRAW=_gigabyte_bgra8.raw, 128-byte ASCII GIGABYTE_RAW header + same native payload\n";
+        ofs << "HexRGBA=_rgba8.raw, R8 G8 B8 A8 byte order, 4 bytes per pixel, no header\n";
+        ofs << "MatchesPreviewSwapchain=DXGI_FORMAT_B8G8R8A8_UNORM\n";
+        ofs << "R min=" << static_cast<int>(minV[0]) << " max=" << static_cast<int>(maxV[0]) << " unique=" << unique[0] << "\n";
+        ofs << "G min=" << static_cast<int>(minV[1]) << " max=" << static_cast<int>(maxV[1]) << " unique=" << unique[1] << "\n";
+        ofs << "B min=" << static_cast<int>(minV[2]) << " max=" << static_cast<int>(maxV[2]) << " unique=" << unique[2] << "\n";
+        ofs << "Any value > 255=NO\n";
+        return ofs.good();
+    }
+
+    static bool ssp_write_rgb16_tiff(const std::wstring &path, int w, int h, const std::vector<uint16_t> &rgb10)
+    {
+        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool needUninit = SUCCEEDED(hr);
+        IWICImagingFactory *factory = nullptr;
+        IWICBitmapEncoder *encoder = nullptr;
+        IWICStream *stream = nullptr;
+        IWICBitmapFrameEncode *frame = nullptr;
+        IPropertyBag2 *bag = nullptr;
+        bool ok = false;
+        do
+        {
+            hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+            if (FAILED(hr) || !factory)
+                break;
+            hr = factory->CreateStream(&stream);
+            if (FAILED(hr) || !stream)
+                break;
+            hr = stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE);
+            if (FAILED(hr))
+                break;
+            hr = factory->CreateEncoder(GUID_ContainerFormatTiff, nullptr, &encoder);
+            if (FAILED(hr) || !encoder)
+                break;
+            hr = encoder->Initialize(stream, WICBitmapEncoderNoCache);
+            if (FAILED(hr))
+                break;
+            hr = encoder->CreateNewFrame(&frame, &bag);
+            if (FAILED(hr) || !frame)
+                break;
+            hr = frame->Initialize(bag);
+            if (FAILED(hr))
+                break;
+            hr = frame->SetSize(static_cast<UINT>(w), static_cast<UINT>(h));
+            if (FAILED(hr))
+                break;
+            WICPixelFormatGUID pf = GUID_WICPixelFormat48bppRGB;
+            hr = frame->SetPixelFormat(&pf);
+            if (FAILED(hr) || !IsEqualGUID(pf, GUID_WICPixelFormat48bppRGB))
+                break;
+            std::vector<uint16_t> rgb16(rgb10.size());
+            for (size_t i = 0; i < rgb10.size(); ++i)
+                rgb16[i] = static_cast<uint16_t>((static_cast<uint32_t>(rgb10[i]) * 65535u + 511u) / 1023u);
+            const UINT stride = static_cast<UINT>(w * 3 * sizeof(uint16_t));
+            const UINT imageSize = static_cast<UINT>(rgb16.size() * sizeof(uint16_t));
+            hr = frame->WritePixels(static_cast<UINT>(h), stride, imageSize, reinterpret_cast<BYTE *>(rgb16.data()));
+            if (FAILED(hr))
+                break;
+            hr = frame->Commit();
+            if (FAILED(hr))
+                break;
+            hr = encoder->Commit();
+            if (FAILED(hr))
+                break;
+            ok = true;
+        } while (false);
+        if (bag)
+            bag->Release();
+        if (frame)
+            frame->Release();
+        if (encoder)
+            encoder->Release();
+        if (stream)
+            stream->Release();
+        if (factory)
+            factory->Release();
+        if (needUninit)
+            CoUninitialize();
+        return ok;
+    }
 }
 
 bool SharedScenePipeline::copy_fp16_to_scene()
@@ -1457,6 +1999,125 @@ bool SharedScenePipeline::readback_to_frame(int frame_w, int frame_h, uint64_t p
     return true;
 }
 
+bool SharedScenePipeline::export_scene_rgb10(const wchar_t *base_path, int raw_flags, bool export_tiff, bool export_stats, bool export_gigabyte_raw)
+{
+    if (!base_path || !*base_path || !ctx_ || !rt_scene_stage_fp16_ || !rt_scene_fp16_ || rt_w_ <= 0 || rt_h_ <= 0)
+        return false;
+
+    ctx_->CopyResource(rt_scene_stage_fp16_.Get(), rt_scene_fp16_.Get());
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (FAILED(ctx_->Map(rt_scene_stage_fp16_.Get(), 0, D3D11_MAP_READ, 0, &m)))
+        return false;
+
+    const size_t pixelCount = static_cast<size_t>(rt_w_) * static_cast<size_t>(rt_h_);
+    std::vector<uint16_t> rgba16f;
+    std::vector<uint16_t> rgb10;
+    std::vector<uint8_t> bgra8;
+    std::vector<uint32_t> abgr2101010;
+    const bool sourceIs10Bit = (preview_source_bit_depth_ >= 10);
+    rgba16f.resize(pixelCount * 4u);
+    rgb10.resize(pixelCount * 3u);
+    bgra8.resize(pixelCount * 4u);
+    abgr2101010.resize(pixelCount);
+    for (int y = 0; y < rt_h_; ++y)
+    {
+        const uint8_t *srcRow = static_cast<const uint8_t *>(m.pData) + static_cast<size_t>(y) * static_cast<size_t>(m.RowPitch);
+        const uint16_t *src = reinterpret_cast<const uint16_t *>(srcRow);
+        for (int x = 0; x < rt_w_; ++x)
+        {
+            const size_t pixelIndex = static_cast<size_t>(y) * static_cast<size_t>(rt_w_) + static_cast<size_t>(x);
+            const size_t si = static_cast<size_t>(x) * 4u;
+            const size_t fpi = pixelIndex * 4u;
+            const size_t di = pixelIndex * 3u;
+            const size_t bi = pixelIndex * 4u;
+
+            rgba16f[fpi + 0u] = src[si + 0u];
+            rgba16f[fpi + 1u] = src[si + 1u];
+            rgba16f[fpi + 2u] = src[si + 2u];
+            rgba16f[fpi + 3u] = src[si + 3u];
+
+            const float r = DirectX::PackedVector::XMConvertHalfToFloat(src[si + 0u]);
+            const float g = DirectX::PackedVector::XMConvertHalfToFloat(src[si + 1u]);
+            const float b = DirectX::PackedVector::XMConvertHalfToFloat(src[si + 2u]);
+            const uint16_t r10 = ssp_float_to_10bit(r);
+            const uint16_t g10 = ssp_float_to_10bit(g);
+            const uint16_t b10 = ssp_float_to_10bit(b);
+            rgb10[di + 0u] = r10;
+            rgb10[di + 1u] = g10;
+            rgb10[di + 2u] = b10;
+
+            bgra8[bi + 0u] = ssp_float_to_8bit(b);
+            bgra8[bi + 1u] = ssp_float_to_8bit(g);
+            bgra8[bi + 2u] = ssp_float_to_8bit(r);
+            bgra8[bi + 3u] = 255u;
+
+            abgr2101010[pixelIndex] =
+                ((static_cast<uint32_t>(r10) & 0x3FFu) << 0u) |
+                ((static_cast<uint32_t>(g10) & 0x3FFu) << 10u) |
+                ((static_cast<uint32_t>(b10) & 0x3FFu) << 20u) |
+                (3u << 30u);
+        }
+    }
+    ctx_->Unmap(rt_scene_stage_fp16_.Get(), 0);
+
+    const bool exportNativeRaw = (raw_flags & GCAP_EXPORT_RAW_NATIVE) != 0;
+    const bool exportRgb10Raw = (raw_flags & GCAP_EXPORT_RAW_RGB10_U16) != 0;
+    const bool exportRgba16Raw = (raw_flags & GCAP_EXPORT_RAW_RGBA16) != 0;
+    const bool exportRgba8Raw = (raw_flags & GCAP_EXPORT_RAW_RGBA8) != 0;
+    const bool exportFp16Raw = sourceIs10Bit && (raw_flags & GCAP_EXPORT_RAW_ALL) == GCAP_EXPORT_RAW_ALL;
+    const std::wstring base(base_path);
+    bool ok = true;
+    if (raw_flags != 0)
+    {
+        if (sourceIs10Bit)
+        {
+            if (exportFp16Raw)
+                ok = ssp_write_fp16_raw(base + L"_fp16_rgba16f.raw", rt_w_, rt_h_, rgba16f) && ok;
+            if (exportRgb10Raw)
+                ok = ssp_write_rgb10_raw_value(base + L"_rgb10.raw", rt_w_, rt_h_, rgb10) && ok;
+            if (exportNativeRaw)
+                ok = ssp_write_abgr2101010_raw_value(base + L"_abgr2101010.raw", rt_w_, rt_h_, abgr2101010) && ok;
+            if (exportRgba16Raw)
+                ok = ssp_write_rgba16_expanded_raw(base + L"_rgba16_expanded.raw", rt_w_, rt_h_, rgb10) && ok;
+        }
+        else
+        {
+            if (exportNativeRaw)
+                ok = ssp_write_bgra8_raw_value(base + L"_bgra8.raw", rt_w_, rt_h_, bgra8) && ok;
+            if (exportRgba8Raw)
+                ok = ssp_write_rgba8_raw_value(base + L"_rgba8.raw", rt_w_, rt_h_, bgra8) && ok;
+        }
+    }
+    if (export_gigabyte_raw)
+    {
+        const int sourceBitDepth = preview_source_bit_depth_ > 0 ? preview_source_bit_depth_ : (sourceIs10Bit ? 10 : 8);
+        if (sourceIs10Bit)
+        {
+            ok = ssp_write_abgr2101010_gigabyte_raw(base + L"_gigabyte_abgr2101010.raw", rt_w_, rt_h_, sourceBitDepth, abgr2101010) && ok;
+        }
+        else
+        {
+            ok = ssp_write_bgra8_gigabyte_raw(base + L"_gigabyte_bgra8.raw", rt_w_, rt_h_, sourceBitDepth, bgra8) && ok;
+        }
+    }
+    if (export_tiff)
+        ok = ssp_write_rgb16_tiff(base + L".tiff", rt_w_, rt_h_, rgb10) && ok;
+    if (export_stats)
+    {
+        const int sourceBitDepth = preview_source_bit_depth_ > 0 ? preview_source_bit_depth_ : (sourceIs10Bit ? 10 : 8);
+        ok = sourceIs10Bit
+                 ? (ssp_write_rgb10_stats(base + L".stats.txt", rt_w_, rt_h_, sourceBitDepth, rgb10) && ok)
+                 : (ssp_write_bgra8_stats(base + L".stats.txt", rt_w_, rt_h_, sourceBitDepth, bgra8) && ok);
+    }
+
+    char msg[512] = {};
+    std::snprintf(msg, sizeof(msg),
+                  "[SharedScene] export_scene_rgb10 base=%ls size=%dx%d sourceBitDepth=%d exportAs=%s rawFlags=0x%x gigabyteRaw=%d tiff=%d stats=%d ok=%d",
+                  base_path, rt_w_, rt_h_, preview_source_bit_depth_, sourceIs10Bit ? "abgr2101010" : "bgra8", raw_flags, export_gigabyte_raw ? 1 : 0, export_tiff ? 1 : 0, export_stats ? 1 : 0, ok ? 1 : 0);
+    ssp_log_text(msg);
+    return ok;
+}
+
 void SharedScenePipeline::release_preview_swapchain()
 {
     preview_rtv_.Reset();
@@ -1464,6 +2125,8 @@ void SharedScenePipeline::release_preview_swapchain()
     preview_swapchain_.Reset();
     preview_w_ = 0;
     preview_h_ = 0;
+    preview_swapchain_10bit_ = false;
+    preview_swapchain_format_ = DXGI_FORMAT_UNKNOWN;
 }
 
 bool SharedScenePipeline::ensure_preview_swapchain(int w, int h)
@@ -1501,14 +2164,29 @@ bool SharedScenePipeline::ensure_preview_swapchain(int w, int h)
         !factory)
         return false;
 
+    const int effectiveMode = (preview_swapchain_mode_ == GCAP_PREVIEW_BITDEPTH_AUTO)
+                                  ? ((preview_source_bit_depth_ >= 10) ? GCAP_PREVIEW_BITDEPTH_10BIT : GCAP_PREVIEW_BITDEPTH_8BIT)
+                                  : preview_swapchain_mode_;
+    const DXGI_FORMAT desiredFormat = (effectiveMode == GCAP_PREVIEW_BITDEPTH_8BIT)
+                                          ? DXGI_FORMAT_B8G8R8A8_UNORM
+                                          : DXGI_FORMAT_R10G10B10A2_UNORM;
+
+    if (preview_swapchain_ && preview_swapchain_format_ != DXGI_FORMAT_UNKNOWN && preview_swapchain_format_ != desiredFormat)
+    {
+        char msg[320] = {};
+        std::snprintf(msg, sizeof(msg),
+                      "[SharedScene] preview swapchain format change: mode=%d sourceBitDepth=%d old=%s desired=%s",
+                      preview_swapchain_mode_, preview_source_bit_depth_, ss_dxgi_format_name(preview_swapchain_format_), ss_dxgi_format_name(desiredFormat));
+        ssp_log_text(msg);
+        release_preview_swapchain();
+    }
+
     if (!preview_swapchain_)
     {
         DXGI_SWAP_CHAIN_DESC1 sd{};
         sd.Width = (UINT)clientW;
         sd.Height = (UINT)clientH;
-        sd.Format = preview_swapchain_10bit_
-                        ? DXGI_FORMAT_R10G10B10A2_UNORM
-                        : DXGI_FORMAT_B8G8R8A8_UNORM;
+        sd.Format = desiredFormat;
         sd.SampleDesc.Count = 1;
         sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         sd.BufferCount = 2;
@@ -1524,14 +2202,36 @@ bool SharedScenePipeline::ensure_preview_swapchain(int w, int h)
             nullptr,
             &preview_swapchain_);
 
+        if ((FAILED(hr) || !preview_swapchain_) && sd.Format == DXGI_FORMAT_R10G10B10A2_UNORM)
+        {
+            char warn[320] = {};
+            std::snprintf(warn, sizeof(warn),
+                          "[SharedScene] 10-bit preview swapchain failed hr=0x%08X, fallback to 8-bit BGRA",
+                          static_cast<unsigned>(hr));
+            ssp_log_text(warn);
+
+            preview_swapchain_.Reset();
+            sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            hr = factory->CreateSwapChainForHwnd(
+                d3d_,
+                (HWND)preview_hwnd_,
+                &sd,
+                nullptr,
+                nullptr,
+                &preview_swapchain_);
+        }
+
         if (FAILED(hr) || !preview_swapchain_)
             return false;
 
+        preview_swapchain_format_ = sd.Format;
+        preview_swapchain_10bit_ = (sd.Format == DXGI_FORMAT_R10G10B10A2_UNORM);
+
         {
-            char msg[256] = {};
+            char msg[320] = {};
             std::snprintf(msg, sizeof(msg),
-                          "[SharedScene] preview swapchain created: %dx%d format=%s preview_swapchain_10bit=%d",
-                          clientW, clientH, ss_dxgi_format_name(sd.Format), preview_swapchain_10bit_ ? 1 : 0);
+                          "[SharedScene] preview swapchain created: %dx%d requestedMode=%d sourceBitDepth=%d effectiveMode=%d actualFormat=%s actual10bit=%d",
+                          clientW, clientH, preview_swapchain_mode_, preview_source_bit_depth_, effectiveMode, ss_dxgi_format_name(sd.Format), preview_swapchain_10bit_ ? 1 : 0);
             ssp_log_text(msg);
         }
 
@@ -1691,9 +2391,10 @@ bool SharedScenePipeline::present_preview(int src_w, int src_h)
     return SUCCEEDED(hr);
 }
 
-
 DXGI_FORMAT SharedScenePipeline::preview_backbuffer_format() const
 {
+    if (preview_swapchain_format_ != DXGI_FORMAT_UNKNOWN)
+        return preview_swapchain_format_;
     if (!preview_backbuf_)
         return DXGI_FORMAT_UNKNOWN;
     D3D11_TEXTURE2D_DESC d{};

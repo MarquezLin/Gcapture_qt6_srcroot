@@ -31,15 +31,24 @@ struct TiffBitDepthReport
     bool strictTenBitRamp = false;
     bool visualTenBitRampCandidate = false;
     bool likelyTenBitContent = false;
+    int rampStatus = 0;
+    QString rampStatusText;
     QString rampReason;
     QString strictRampReason;
     QString visualRampReason;
+    QString rampNote;
 
     bool valuesLookShifted10Bit = false;
     bool valuesLook8BitExpanded = false;
 
     QByteArray previewRgba64;
     int previewStrideBytes = 0;
+
+    int sampledRowY = -1;
+    QString sampledRowSource;
+    QString sampledRowLogical10Rule;
+    QString sampledRowRaw16Csv;
+    QString sampledRowLogical10Csv;
 };
 
 class TiffAnalyzer

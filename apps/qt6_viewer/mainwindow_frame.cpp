@@ -5,29 +5,52 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
+#include <QImage>
 #include <QMessageBox>
+#include <QStringList>
+#include <cstring>
 
 namespace
 {
-static const char *packetFmtNameFrame(int fmt)
-{
-    switch (fmt)
+    static const char *packetFmtNameFrame(int fmt)
     {
-    case GCAP_FMT_NV12:
-        return "NV12";
-    case GCAP_FMT_P010:
-        return "P010";
-    case GCAP_FMT_YUY2:
-        return "YUY2";
-    case GCAP_FMT_Y210:
-        return "Y210";
-    case GCAP_FMT_ARGB:
-        return "ARGB";
-    default:
-        return "UNKNOWN";
+        switch (fmt)
+        {
+        case GCAP_FMT_NV12:
+            return "NV12";
+        case GCAP_FMT_P010:
+            return "P010";
+        case GCAP_FMT_YUY2:
+            return "YUY2";
+        case GCAP_FMT_Y210:
+            return "Y210";
+        case GCAP_FMT_ARGB:
+            return "ARGB";
+        default:
+            return "UNKNOWN";
+        }
     }
-}
 } // namespace
+
+void MainWindow::applyInitialPreviewSizeFromSource(int width, int height)
+{
+    if (initialPreviewSizeApplied_ || width <= 0 || height <= 0 || !previewWindow_)
+        return;
+
+    // Only auto-size once after opening capture, using the actual frame size
+    // delivered by the backend callback. Later source mode changes should not
+    // resize the window; users can manually resize the preview as needed.
+    const QSize appliedContent = previewWindow_->resizeToSourceContent(width, height);
+    initialPreviewSizeApplied_ = true;
+
+    MainWindow::postLog(QStringLiteral("[Preview] initial window size applied from source=%1x%2 content=%3x%4 window=%5x%6")
+                            .arg(width)
+                            .arg(height)
+                            .arg(appliedContent.width())
+                            .arg(appliedContent.height())
+                            .arg(previewWindow_->width())
+                            .arg(previewWindow_->height()));
+}
 
 void MainWindow::updateFrameSourceState(uint64_t ptsNs, int width, int height, uint64_t &lastPtsTracker)
 {
@@ -93,41 +116,58 @@ void MainWindow::logFramePacketIfNeeded(const gcap_frame_packet_t &pkt)
     MainWindow::postLog(line);
 }
 
-QString MainWindow::buildSnapshotPath() const
+QString MainWindow::buildSnapshotBasePath() const
 {
     const QString baseDir = QCoreApplication::applicationDirPath() + "/snapshots";
     QDir().mkpath(baseDir);
 
     const QDateTime now = QDateTime::currentDateTime();
     const QString ts = now.toString("yyyyMMdd_HHmmss_zzz");
-    return baseDir + "/" + QStringLiteral("snapshot_%1.png").arg(ts);
+    return baseDir + "/" + QStringLiteral("snapshot_%1").arg(ts);
 }
 
-bool MainWindow::saveSnapshotImage(QString *outPath)
+QString MainWindow::buildSnapshotPath() const
+{
+    return buildSnapshotBasePath() + ".png";
+}
+
+bool MainWindow::saveSnapshotImage(QString *outPath, const QString &fullPath)
 {
     if (lastFrameImage_.isNull())
         return false;
 
-    const QString fullPath = buildSnapshotPath();
-    const bool ok = lastFrameImage_.save(fullPath, "PNG");
+    const QString finalPath = fullPath.isEmpty() ? buildSnapshotPath() : fullPath;
+    const bool ok = lastFrameImage_.save(finalPath, "PNG");
     if (ok && outPath)
-        *outPath = fullPath;
+        *outPath = finalPath;
     return ok;
+}
+
+bool MainWindow::saveSceneExports(const QString &basePath, gcap_snapshot_export_result_t *result)
+{
+    if (!h_ || basePath.isEmpty() || !result)
+        return false;
+
+    constexpr bool kSnapshotTiffExportEnabled = true;
+
+    const QByteArray baseUtf8 = QDir::toNativeSeparators(basePath).toUtf8();
+    gcap_snapshot_export_desc_t desc{};
+    desc.base_path_utf8 = baseUtf8.constData();
+    desc.flags = GCAP_EXPORT_RAW_NATIVE | GCAP_EXPORT_RAW_GIGABYTE_HEADER | GCAP_EXPORT_RAW_RGB10_U16 | GCAP_EXPORT_RAW_RGBA8 | GCAP_EXPORT_STATS | GCAP_EXPORT_PNG;
+    if (kSnapshotTiffExportEnabled)
+        desc.flags |= GCAP_EXPORT_TIFF;
+
+    std::memset(result, 0, sizeof(*result));
+    const gcap_status_t st = gcap_export_snapshot(h_, &desc, result);
+    return st == GCAP_OK;
 }
 
 void MainWindow::onFrameArrived(const QImage &img)
 {
     lastFrameImage_ = img;
-
-    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-    if (previewWindow_ && previewWindow_->isVisible() && (lastPreviewPushMs_ == 0 || (nowMs - lastPreviewPushMs_) >= 33))
-    {
-        previewWindow_->setFrame(img);
-        lastPreviewPushMs_ = nowMs;
-    }
+    if (!img.isNull())
+        applyInitialPreviewSizeFromSource(img.width(), img.height());
 }
-
-
 
 void MainWindow::onSnapshot()
 {
@@ -138,23 +178,71 @@ void MainWindow::onSnapshot()
         return;
     }
 
-    QString fullPath;
-    const bool ok = saveSnapshotImage(&fullPath);
-    const QString fileName = QFileInfo(fullPath).fileName();
-    if (!ok)
+    const QString basePath = buildSnapshotBasePath();
+    gcap_snapshot_export_result_t result{};
+    const bool sceneOk = saveSceneExports(basePath, &result);
+
+    QString pngPath = result.png_path[0] ? QString::fromUtf8(result.png_path) : QString();
+    bool pngOk = !pngPath.isEmpty();
+    if (!pngOk)
+    {
+        pngPath = basePath + ".png";
+        pngOk = saveSnapshotImage(&pngPath, pngPath);
+    }
+
+    if (!pngOk && !sceneOk)
     {
         QMessageBox::warning(this, "Snapshot",
-                             QString("Snapshot storage failed:%1").arg(fullPath));
+                             QStringLiteral("Snapshot / scene export failed.\nBase path: %1").arg(basePath));
         return;
+    }
+
+    QStringList saved;
+    const auto appendPath = [&saved](const char *p)
+    {
+        if (p && p[0])
+            saved << QString::fromUtf8(p);
+    };
+
+    if (pngOk)
+        saved << pngPath;
+
+    if (sceneOk)
+    {
+        appendPath(result.native_raw_path);
+        appendPath(result.gigabyte_native_raw_path);
+        appendPath(result.rgb10_u16_path);
+        appendPath(result.rgba8_path);
+        appendPath(result.tiff_path);
+        appendPath(result.stats_path);
+
+        const QString source = result.source_bit_depth >= 10 ? QStringLiteral("10-bit") : QStringLiteral("8-bit");
+        QStringList logParts;
+        logParts << QStringLiteral("source=%1").arg(source)
+                 << QStringLiteral("PNG=%1").arg(pngPath)
+                 << QStringLiteral("nativeRAW=%1").arg(QString::fromUtf8(result.native_raw_path))
+                 << QStringLiteral("gigaNativeRAW=%1").arg(QString::fromUtf8(result.gigabyte_native_raw_path))
+                 << QStringLiteral("RGB10=%1").arg(QString::fromUtf8(result.rgb10_u16_path))
+                 << QStringLiteral("RGBA8=%1").arg(QString::fromUtf8(result.rgba8_path))
+                 << QStringLiteral("TIFF=%1").arg(result.tiff_path[0] ? QString::fromUtf8(result.tiff_path) : QStringLiteral("disabled"))
+                 << QStringLiteral("STATS=%1").arg(QString::fromUtf8(result.stats_path))
+                 << QStringLiteral("flags=0x%1").arg(QString::number(result.generated_flags, 16));
+        MainWindow::postLog(QStringLiteral("[SceneExport] %1").arg(logParts.join(QStringLiteral(" "))));
     }
 
     if (ui->statusbar)
     {
+        const QString statusFile = sceneOk && result.native_raw_path[0]
+                                       ? QFileInfo(QString::fromUtf8(result.native_raw_path)).fileName()
+                                       : QFileInfo(pngPath).fileName();
         ui->statusbar->showMessage(
-            QStringLiteral("Snapshot saved: %1").arg(fileName),
-            5000);
+            sceneOk
+                ? QStringLiteral("Snapshot + scene export saved: %1").arg(statusFile)
+                : QStringLiteral("Snapshot saved: %1").arg(statusFile),
+            6000);
     }
 
+    saved.removeDuplicates();
     QMessageBox::information(this, "Snapshot",
-                             QString("Snapshot already saved:\n%1").arg(fullPath));
+                             QStringLiteral("Saved files:\n%1").arg(saved.join("\n")));
 }
