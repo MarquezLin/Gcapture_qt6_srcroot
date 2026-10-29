@@ -5,6 +5,12 @@
 - Whichever limit is reached first requests a new segment at the next video keyframe.
 - The selected filename is the first segment; later segments append `_002`, `_003`, etc.
 - Switch containers on a video key packet, without resetting the video/AAC encoders.
+- Finalize the previous container on one background worker so writing its trailer
+  and closing the file do not block encoding the new segment. Background errors
+  are reported during subsequent writes or Stop; Stop waits for completion.
+  At most one old container is pending. If it is still finishing at the next
+  rollover, wait rather than accumulate workers or open files. Opening the new
+  file and writing ordinary packets can still block on storage.
 - Timestamps in each segment are rebased to the new video keyframe; negative AAC
   preroll timestamps are possible at the boundary.
 - Begin looking for a keyframe 64 MiB before the target. If no keyframe arrives
@@ -15,7 +21,17 @@
 - Never overwrite an existing subsequent segment. Report write, trailer, and
   file-close failures; do not claim a failed segment is playable.
 
-## Manual verification (not yet performed)
+## Automated verification (2026-10-27)
+
+Synthetic H.264/AAC and video-only recordings passed independent segment decoding
+and timestamp checks. A test-local 1.5-second trailer delay blocked the original
+writer for about 1.5 seconds; with background finalization, tested writes remained
+below 5 ms and Stop waited for the outstanding trailer. Tests also covered five
+consecutive segments, background failure reporting on writes and Stop, reopening
+after failure, and refusing to overwrite an existing `_002` file. These tests do
+not replace live capture/storage validation.
+
+## Manual verification (hardware validation still required)
 
 1. Build in Qt Creator. For a short capacity test, temporarily set
    `cfg.segment_bytes` to `8ULL * 1024 * 1024`, record several segments with

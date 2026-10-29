@@ -1,35 +1,39 @@
 #pragma once
 
 #include <QDialog>
+#include <array>
+#include <cstdint>
+#include <gvfg_capture.h>
 
 class GvfgSource;
 class QLabel;
 class QLineEdit;
 class QPushButton;
 class QSpinBox;
+class QComboBox;
 
 class OsdDialog final : public QDialog
 {
     Q_OBJECT
-
 public:
     explicit OsdDialog(GvfgSource *source, QWidget *parent = nullptr);
-
 private:
-    void chooseColor();
-    void apply();
-    void clear();
-    void updateColorButton();
-    bool updatePlacement();
-
+    struct Controls
+    {
+        QLineEdit *text = nullptr;
+        QComboBox *font = nullptr;
+        QSpinBox *x = nullptr, *y = nullptr, *fontSize = nullptr;
+        QPushButton *color = nullptr, *apply = nullptr;
+        QLabel *bounds = nullptr, *status = nullptr;
+        uint32_t colorRgb = 0xffffffu;
+    };
+    void refreshFonts();
+    void chooseColor(uint32_t index);
+    void apply(uint32_t index);
+    void clear(uint32_t index);
+    void setVisible(uint32_t index, bool visible);
+    void updateColorButton(uint32_t index);
+    bool updatePlacement(uint32_t index);
     GvfgSource *source_ = nullptr;
-    QLineEdit *text_ = nullptr;
-    QSpinBox *x_ = nullptr;
-    QSpinBox *y_ = nullptr;
-    QSpinBox *fontSize_ = nullptr;
-    QPushButton *colorButton_ = nullptr;
-    QPushButton *applyButton_ = nullptr;
-    QLabel *boundsStatus_ = nullptr;
-    QLabel *status_ = nullptr;
-    unsigned int colorRgb_ = 0x00ffffffu;
+    std::array<Controls, GVFG_OSD_SLOT_COUNT> controls_;
 };

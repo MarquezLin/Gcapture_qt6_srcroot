@@ -46,6 +46,8 @@ private:
     QString currentPath_;
     QVector<DicomSeries> series_;
     int currentSeriesIndex_ = -1;
+    Qt::WindowStates windowedState_ = Qt::WindowNoState;
+    QRect windowedGeometry_;
     DicomFrame frame_;
 
     RawPreviewWidget *viewer_ = nullptr;

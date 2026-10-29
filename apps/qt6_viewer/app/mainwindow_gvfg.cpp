@@ -99,8 +99,9 @@ bool MainWindow::startGvfgCapture(void *previewHwnd)
     currentProfile_.fps_den = 0;
 
     const bool audioEnabled = !ui->checkAudioMonitoring || ui->checkAudioMonitoring->isChecked();
+    const bool syncEnabled = !ui->checkGvfgAvSync || ui->checkGvfgAvSync->isChecked();
     if (!gvfg_->start(previewHwnd, deviceIndex_,
-                      zeroCopyEnabled, audioEnabled))
+                      zeroCopyEnabled, audioEnabled, syncEnabled))
     {
         gvfg_->close();
         clearPreviewSurface();
@@ -126,14 +127,16 @@ bool MainWindow::startGvfgCapture(void *previewHwnd)
     {
         const gvfg_audio_format_t audio = gvfg_->audioFormat();
         setAudioMonitoringStatus(QStringLiteral("Monitoring (GVFG WASAPI)"),
-                                 QStringLiteral("Windows default audio output via GVFG Audio Playback Helper\n%1 Hz, %2 channels, %3-bit PCM\nA/V synchronization is handled by the helper.")
+                                 QStringLiteral("Windows default audio output via GVFG Playback Helper\n%1 Hz, %2 channels, %3-bit PCM\nA/V sync: %4")
                                      .arg(audio.sample_rate)
                                      .arg(audio.channels)
-                                     .arg(audio.bits_per_sample));
-        MainWindow::postLog(QStringLiteral("[GVFG][Audio] WASAPI helper playback requested: %1 Hz, %2 ch, %3-bit PCM; helper A/V sync enabled")
+                                     .arg(audio.bits_per_sample)
+                                     .arg(syncEnabled ? QStringLiteral("enabled") : QStringLiteral("disabled (independent playback)")));
+        MainWindow::postLog(QStringLiteral("[GVFG][Audio] WASAPI helper playback requested: %1 Hz, %2 ch, %3-bit PCM; helper A/V sync %4")
                                 .arg(audio.sample_rate)
                                 .arg(audio.channels)
-                                .arg(audio.bits_per_sample));
+                                .arg(audio.bits_per_sample)
+                                .arg(syncEnabled ? QStringLiteral("enabled") : QStringLiteral("disabled")));
     }
     else
     {

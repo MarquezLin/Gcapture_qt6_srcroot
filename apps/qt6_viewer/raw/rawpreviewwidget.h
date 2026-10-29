@@ -25,6 +25,7 @@ public:
 
     void setHexadecimal(bool enabled);
     void resetView();
+    void actualSize();
 
 signals:
     void pixelTextChanged(const QString &text);
@@ -59,6 +60,7 @@ private:
     bool d3dReady_ = false;
 
     double zoom_ = 1.0;
+    bool fitToWindow_ = true;
     QPointF pan_;
 
     bool panning_ = false;

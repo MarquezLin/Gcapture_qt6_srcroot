@@ -243,6 +243,8 @@ void MainWindow::setupBackendControls()
     const bool gvfgSelected = selectedBackend() == CaptureBackend::Gvfg;
     if (ui->checkZeroCopy)
         ui->checkZeroCopy->setVisible(gvfgSelected);
+    if (ui->checkGvfgAvSync)
+        ui->checkGvfgAvSync->setVisible(gvfgSelected);
     if (ui->labelGvfgVolume)
         ui->labelGvfgVolume->setVisible(gvfgSelected);
     if (ui->sliderGvfgVolume)

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <deque>
+#include <future>
 #include <limits>
 
 #ifdef CAPTURE_ENABLE_FFMPEG
@@ -37,6 +38,17 @@ static void setErr(std::string *out, const std::string &msg)
 {
     if (out)
         *out = msg;
+}
+
+// This context belongs exclusively to the finalizer after a segment switch.
+// Encoders and the new container remain owned by the recording worker.
+static int finalizeContainer(AVFormatContext *fmt)
+{
+    const int trailer = av_write_trailer(fmt);
+    const int ioError = fmt->pb ? fmt->pb->error : 0;
+    const int closed = fmt->pb ? avio_closep(&fmt->pb) : 0;
+    avformat_free_context(fmt);
+    return trailer < 0 ? trailer : (ioError < 0 ? ioError : closed);
 }
 
 static const char *fmtName(FfmpegVideoPixelFormat fmt)
@@ -224,6 +236,10 @@ struct FfmpegVideoRecorder::Impl
     std::deque<AVPacket *> pendingVideo;
     std::deque<AVPacket *> pendingAudio;
     uint64_t pendingBytes = 0;
+    // At most one old container may finish in the background.
+    std::future<int> finalizer;
+    std::string finalizingPath;
+    int finalizationResult = 0;
 #endif
 };
 
@@ -777,6 +793,7 @@ bool FfmpegVideoRecorder::checkStorage(std::string *error)
 bool FfmpegVideoRecorder::nextSegment(int64_t originNs, std::string *error)
 {
 #ifdef CAPTURE_ENABLE_FFMPEG
+    if (!finishPendingSegment(true, error)) return false;
     const auto original = std::filesystem::u8path(cfg_.path);
     char suffix[32]{};
     std::snprintf(suffix, sizeof(suffix), "_%03u", segment_index_ + 1);
@@ -789,65 +806,93 @@ bool FfmpegVideoRecorder::nextSegment(int64_t originNs, std::string *error)
         setErr(error, "Cannot create recording segment (existing file or path error): " + path.u8string());
         return false;
     }
-    // Finish only the old container; keep video/AAC encoders and queued audio alive.
-    int ret = av_write_trailer(impl_->fmt);
-    impl_->headerWritten = false;
-    if (ret < 0)
+    // Prepare the new container without disturbing the old one on failure.
+    AVFormatContext *next = nullptr;
+    int ret = avformat_alloc_output_context2(&next, nullptr, nullptr, path.u8string().c_str());
+    const auto discardNext = [&]() {
+        if (!next) return;
+        if (next->pb) avio_closep(&next->pb);
+        avformat_free_context(next);
+    };
+    if (ret < 0 || !next)
     {
-        setErr(error, "Recording segment trailer failed: " + ffErr(ret));
-        return false;
-    }
-    ret = avio_closep(&impl_->fmt->pb);
-    if (ret < 0)
-    {
-        setErr(error, "Recording segment close failed: " + ffErr(ret));
-        return false;
-    }
-    avformat_free_context(impl_->fmt);
-    impl_->fmt = nullptr;
-    impl_->stream = nullptr;
-    impl_->audioStream = nullptr;
-    ret = avformat_alloc_output_context2(&impl_->fmt, nullptr, nullptr, path.u8string().c_str());
-    if (ret < 0 || !impl_->fmt)
-    {
+        discardNext();
         setErr(error, "Cannot allocate recording segment: " + path.u8string());
         return false;
     }
-    impl_->stream = avformat_new_stream(impl_->fmt, nullptr);
-    if (!impl_->stream || avcodec_parameters_from_context(impl_->stream->codecpar, impl_->codec) < 0)
+    AVStream *videoStream = avformat_new_stream(next, nullptr);
+    if (!videoStream || avcodec_parameters_from_context(videoStream->codecpar, impl_->codec) < 0)
     {
+        discardNext();
         setErr(error, "Cannot create video stream for recording segment");
         return false;
     }
-    impl_->stream->time_base = impl_->codec->time_base;
+    videoStream->time_base = impl_->codec->time_base;
     if (impl_->codec->codec_id == AV_CODEC_ID_HEVC)
-        impl_->stream->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');
+        videoStream->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');
+    AVStream *audioStream = nullptr;
     if (impl_->audioCodec)
     {
-        impl_->audioStream = avformat_new_stream(impl_->fmt, nullptr);
-        if (!impl_->audioStream || avcodec_parameters_from_context(impl_->audioStream->codecpar, impl_->audioCodec) < 0)
+        audioStream = avformat_new_stream(next, nullptr);
+        if (!audioStream || avcodec_parameters_from_context(audioStream->codecpar, impl_->audioCodec) < 0)
         {
+            discardNext();
             setErr(error, "Cannot create audio stream for recording segment");
             return false;
         }
-        impl_->audioStream->time_base = impl_->audioCodec->time_base;
+        audioStream->time_base = impl_->audioCodec->time_base;
     }
-    ret = avio_open(&impl_->fmt->pb, path.u8string().c_str(), AVIO_FLAG_WRITE);
-    if (ret >= 0) ret = avformat_write_header(impl_->fmt, nullptr);
+    ret = avio_open(&next->pb, path.u8string().c_str(), AVIO_FLAG_WRITE);
+    if (ret >= 0) ret = avformat_write_header(next, nullptr);
     if (ret < 0)
     {
+        discardNext();
         setErr(error, "Cannot open recording segment " + path.u8string() + ": " + ffErr(ret));
         return false;
     }
+    const std::string oldPath = impl_->fmt->url ? impl_->fmt->url : cfg_.path;
+    AVFormatContext *old = impl_->fmt;
+    impl_->fmt = next;
+    impl_->stream = videoStream;
+    impl_->audioStream = audioStream;
     segment_origin_ns_ = originNs;
     impl_->headerWritten = true;
     segment_payload_bytes_ = 0;
     ++segment_index_;
+    impl_->finalizingPath = oldPath;
+    try
+    {
+        impl_->finalizer = std::async(std::launch::async, [old]() { return finalizeContainer(old); });
+    }
+    catch (...)
+    {
+        // Thread creation failure must neither leak the old file nor abandon its trailer.
+        impl_->finalizationResult = finalizeContainer(old);
+    }
+    if (!finishPendingSegment(false, error)) return false;
     return true;
 #else
     (void)originNs; (void)error;
     return false;
 #endif
+}
+
+bool FfmpegVideoRecorder::finishPendingSegment(bool wait, std::string *error)
+{
+#ifdef CAPTURE_ENABLE_FFMPEG
+    if (impl_->finalizer.valid() &&
+        (wait || impl_->finalizer.wait_for(std::chrono::seconds(0)) == std::future_status::ready))
+        impl_->finalizationResult = impl_->finalizer.get();
+    if (impl_->finalizationResult < 0)
+    {
+        setErr(error, "Recording segment finalization failed: " + ffErr(impl_->finalizationResult) +
+                      " | " + impl_->finalizingPath);
+        return false;
+    }
+#else
+    (void)wait; (void)error;
+#endif
+    return true;
 }
 
 bool FfmpegVideoRecorder::writePacket(bool audio, std::string *error)
@@ -921,6 +966,7 @@ bool FfmpegVideoRecorder::drainPackets(bool force, std::string *error)
 bool FfmpegVideoRecorder::writeMuxPacket(bool audio, AVPacket *packet, std::string *error)
 {
 #ifdef CAPTURE_ENABLE_FFMPEG
+    if (!closing_ && !finishPendingSegment(false, error)) return false;
     AVStream *stream = audio ? impl_->audioStream : impl_->stream;
     const AVRational packetTimeBase = stream->time_base;
     if ((cfg_.segment_bytes || cfg_.segment_duration_ns) && !closing_)
@@ -1056,6 +1102,10 @@ bool FfmpegVideoRecorder::close(std::string *error)
     }
     if (impl_)
     {
+        // Stop/destruction waits for all files and reports asynchronous write failures.
+        if (!finishPendingSegment(true, error)) success = false;
+        impl_->finalizationResult = 0;
+        impl_->finalizingPath.clear();
         for (auto &queue : {&impl_->pendingVideo, &impl_->pendingAudio})
         {
             for (AVPacket *packet : *queue) av_packet_free(&packet);

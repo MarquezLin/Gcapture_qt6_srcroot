@@ -30,6 +30,8 @@ private:
     QString path_;
     QStringList siblingRawFiles_;
     int currentFileIndex_ = -1;
+    Qt::WindowStates windowedState_ = Qt::WindowNoState;
+    QRect windowedGeometry_;
     RawFrame frame_;
     RawPreviewWidget *viewer_ = nullptr;
     QLabel *fileLabel_ = nullptr;

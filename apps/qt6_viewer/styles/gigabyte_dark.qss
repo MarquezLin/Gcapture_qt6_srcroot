@@ -197,7 +197,40 @@ QListWidget:focus {
     border-color: #2aa7ff;
 }
 
-QDialog#gvfgOsdTool > QSpinBox {
+QDialog#gvfgOsdTool QWidget#gvfgOsdPage {
+    background: #0b1119;
+    color: #d8e6f3;
+}
+
+QDialog#gvfgOsdTool QTabWidget::pane {
+    background: #0b1119;
+    border: 1px solid #2a4358;
+    border-radius: 5px;
+}
+
+QDialog#gvfgOsdTool QTabBar::tab {
+    background: #162536;
+    color: #b8cadb;
+    border: 1px solid #2a4358;
+    border-bottom: 0;
+    border-top-left-radius: 5px;
+    border-top-right-radius: 5px;
+    padding: 8px 18px;
+    margin-right: 3px;
+}
+
+QDialog#gvfgOsdTool QTabBar::tab:selected {
+    background: #0b1119;
+    color: #ecf6ff;
+    border-top: 2px solid #2aa7ff;
+}
+
+QDialog#gvfgOsdTool QTabBar::tab:hover:!selected {
+    background: #1f3449;
+    color: #ecf6ff;
+}
+
+QDialog#gvfgOsdTool QSpinBox {
     background: #080e15;
     color: #d8e6f3;
     border: 1px solid #2a4358;
@@ -208,12 +241,12 @@ QDialog#gvfgOsdTool > QSpinBox {
     selection-color: #ffffff;
 }
 
-QDialog#gvfgOsdTool > QSpinBox:hover,
-QDialog#gvfgOsdTool > QSpinBox:focus {
+QDialog#gvfgOsdTool QSpinBox:hover,
+QDialog#gvfgOsdTool QSpinBox:focus {
     border-color: #2aa7ff;
 }
 
-QDialog#gvfgOsdTool > QSpinBox QLineEdit {
+QDialog#gvfgOsdTool QSpinBox QLineEdit {
     background: transparent;
     color: #d8e6f3;
     border: 0;
@@ -223,56 +256,56 @@ QDialog#gvfgOsdTool > QSpinBox QLineEdit {
     selection-color: #ffffff;
 }
 
-QDialog#gvfgOsdTool > QSpinBox:disabled {
+QDialog#gvfgOsdTool QSpinBox:disabled {
     background: #0b1016;
     color: #627283;
     border-color: #1d2b38;
 }
 
-QDialog#gvfgOsdTool > QSpinBox QLineEdit:disabled {
+QDialog#gvfgOsdTool QSpinBox QLineEdit:disabled {
     color: #627283;
 }
 
-QDialog#gvfgOsdTool > QSpinBox::up-button,
-QDialog#gvfgOsdTool > QSpinBox::down-button {
+QDialog#gvfgOsdTool QSpinBox::up-button,
+QDialog#gvfgOsdTool QSpinBox::down-button {
     subcontrol-origin: border;
     width: 24px;
     background: #162536;
     border-left: 1px solid #2a4358;
 }
 
-QDialog#gvfgOsdTool > QSpinBox::up-button {
+QDialog#gvfgOsdTool QSpinBox::up-button {
     subcontrol-position: top right;
     border-top-right-radius: 5px;
 }
 
-QDialog#gvfgOsdTool > QSpinBox::down-button {
+QDialog#gvfgOsdTool QSpinBox::down-button {
     subcontrol-position: bottom right;
     border-bottom-right-radius: 5px;
 }
 
-QDialog#gvfgOsdTool > QSpinBox::up-button:hover,
-QDialog#gvfgOsdTool > QSpinBox::down-button:hover {
+QDialog#gvfgOsdTool QSpinBox::up-button:hover,
+QDialog#gvfgOsdTool QSpinBox::down-button:hover {
     background: #1f3449;
 }
 
-QDialog#gvfgOsdTool > QSpinBox::up-button:pressed,
-QDialog#gvfgOsdTool > QSpinBox::down-button:pressed {
+QDialog#gvfgOsdTool QSpinBox::up-button:pressed,
+QDialog#gvfgOsdTool QSpinBox::down-button:pressed {
     background: #0f6da7;
 }
 
-QDialog#gvfgOsdTool > QSpinBox::up-button:disabled,
-QDialog#gvfgOsdTool > QSpinBox::down-button:disabled {
+QDialog#gvfgOsdTool QSpinBox::up-button:disabled,
+QDialog#gvfgOsdTool QSpinBox::down-button:disabled {
     background: #111821;
 }
 
-QDialog#gvfgOsdTool > QSpinBox::up-arrow {
+QDialog#gvfgOsdTool QSpinBox::up-arrow {
     image: url(:/new/prefix1/image/icon_chevron_up.svg);
     width: 12px;
     height: 12px;
 }
 
-QDialog#gvfgOsdTool > QSpinBox::down-arrow {
+QDialog#gvfgOsdTool QSpinBox::down-arrow {
     image: url(:/new/prefix1/image/icon_chevron_down.svg);
     width: 12px;
     height: 12px;

@@ -186,7 +186,8 @@ MainWindow::MainWindow(QWidget *parent)
     setupConnections();
 
     auto *exitFullscreenShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), this);
-    exitFullscreenShortcut->setContext(Qt::ApplicationShortcut);
+    // Keep Esc local so auxiliary dialogs can own their fullscreen exit shortcut.
+    exitFullscreenShortcut->setContext(Qt::WindowShortcut);
     connect(exitFullscreenShortcut, &QShortcut::activated, this, [this]()
             {
                 if (previewFullscreen_)
@@ -747,6 +748,7 @@ void MainWindow::setupConnections()
                     if (ui->sliderGvfgVolume)
                         ui->sliderGvfgVolume->setEnabled(selectedBackend() == CaptureBackend::Gvfg && enabled);
 #endif
+                    updateRuntimeStatusUi();
                     const bool captureRunning = activeCaptureSource() != nullptr;
                     if (!captureRunning)
                         return;

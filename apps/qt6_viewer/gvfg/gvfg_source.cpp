@@ -141,7 +141,7 @@ bool GvfgSource::open(int deviceIndex, bool zeroCopyEnabled)
     return true;
 }
 
-bool GvfgSource::osdPlacement(const QString &text, uint32_t fontSizePx,
+bool GvfgSource::osdPlacement(const QString &text, const QString &fontFamily, uint32_t fontSizePx,
                               OsdPlacement *placement, QString *error) const
 {
     if (error)
@@ -169,8 +169,12 @@ bool GvfgSource::osdPlacement(const QString &text, uint32_t fontSizePx,
     const QByteArray ascii = text.toLatin1();
     uint32_t width = 0;
     uint32_t height = 0;
-    const gvfg_status_t status = gvfg_measure_osd_text(
-        ascii.constData(), static_cast<uint32_t>(ascii.size()), fontSizePx, &width, &height);
+    const QByteArray family = fontFamily.toUtf8();
+    gvfg_channel_osd_config_t config{};
+    config.text = ascii.constData();
+    config.font_family = family.constData();
+    config.font_size_px = fontSizePx;
+    const gvfg_status_t status = gvfg_measure_osd_text(&config, &width, &height);
     if (status != GVFG_OK || width > static_cast<uint32_t>((std::numeric_limits<int>::max)()) ||
         height > static_cast<uint32_t>((std::numeric_limits<int>::max)()))
     {
@@ -189,7 +193,7 @@ bool GvfgSource::osdPlacement(const QString &text, uint32_t fontSizePx,
 bool GvfgSource::normalizeOsdSettings(OsdSettings &settings, OsdPlacement *placement,
                                      QString *error) const
 {
-    if (!osdPlacement(QString::fromLatin1(settings.text), settings.fontSizePx, placement, error))
+    if (!osdPlacement(QString::fromLatin1(settings.text), QString::fromUtf8(settings.fontFamily), settings.fontSizePx, placement, error))
         return false;
     settings.textWidth = static_cast<uint32_t>(placement->textSize.width());
     settings.textHeight = static_cast<uint32_t>(placement->textSize.height());
@@ -203,14 +207,22 @@ bool GvfgSource::normalizeOsdSettings(OsdSettings &settings, OsdPlacement *place
     return true;
 }
 
-bool GvfgSource::setOsd(const QString &text, int x, int y,
+bool GvfgSource::setOsd(uint32_t index, const QString &text, const QString &fontFamily, int x, int y,
                         uint32_t fontSizePx, uint32_t colorRgb, QString *error)
 {
-    OsdSettings settings{text.toLatin1(), x, y, fontSizePx, colorRgb & 0x00ffffffu};
+    if (index >= osdSettings_.size())
+        return false;
+    OsdSettings settings;
+    settings.text = text.toLatin1();
+    settings.fontFamily = fontFamily.toUtf8();
+    settings.x = x;
+    settings.y = y;
+    settings.fontSizePx = fontSizePx;
+    settings.colorRgb = colorRgb & 0x00ffffffu;
     // Validate the original QString before converting: Latin-1 replacement of
     // a non-ASCII character must not accidentally turn it into valid OSD text.
     OsdPlacement placement;
-    if (!osdPlacement(text, fontSizePx, &placement, error))
+    if (!osdPlacement(text, fontFamily, fontSizePx, &placement, error))
         return false;
     if (!placement.fits())
     {
@@ -229,7 +241,7 @@ bool GvfgSource::setOsd(const QString &text, int x, int y,
     }
     if (handle_)
     {
-        const gvfg_status_t status = applyOsdSettings(settings);
+        const gvfg_status_t status = applyOsdSettings(index, settings);
         if (status != GVFG_OK)
         {
             if (error)
@@ -237,7 +249,8 @@ bool GvfgSource::setOsd(const QString &text, int x, int y,
             return false;
         }
     }
-    osdSettings_ = std::move(settings);
+    osdSettings_[index] = std::move(settings);
+    updateOsdDiagnostics();
     osdSizeWarning_.clear();
     return true;
 }
@@ -255,71 +268,120 @@ void GvfgSource::reportOsdSizeWarning(const OsdPlacement &placement)
 
 void GvfgSource::adjustOsdForFrameSize()
 {
-    if (!handle_ || !osdSettings_)
+    if (!handle_)
         return;
-    OsdSettings settings = *osdSettings_;
-    OsdPlacement placement;
-    QString error;
-    if (!normalizeOsdSettings(settings, &placement, &error))
+    for (uint32_t index = 0; index < osdSettings_.size(); ++index)
     {
-        emit errorOccurred(error);
-        return;
+        if (!osdSettings_[index])
+            continue;
+        auto settings = *osdSettings_[index];
+        OsdPlacement placement;
+        QString error;
+        if (!normalizeOsdSettings(settings, &placement, &error))
+        {
+            emit errorOccurred(error);
+            continue;
+        }
+        if (!placement.frameKnown())
+            continue;
+        reportOsdSizeWarning(placement);
+        if (settings.visible &&
+            (settings.x != osdSettings_[index]->x || settings.y != osdSettings_[index]->y))
+        {
+            const auto status = applyOsdSettings(index, settings);
+            if (status != GVFG_OK)
+            {
+                emit errorOccurred(gvfgErrorMessage("gvfg_set_channel_osd", status, handle_));
+                continue;
+            }
+        }
+        osdSettings_[index] = std::move(settings);
     }
-    if (!placement.frameKnown())
-        return;
-    reportOsdSizeWarning(placement);
-    // The SDK also clamps at surface rebuild time, covering the very first
-    // frame after a resolution change, before this queued handler can run.
-    if (settings.x == osdSettings_->x && settings.y == osdSettings_->y)
-        return;
-    const gvfg_status_t status = applyOsdSettings(settings);
-    if (status != GVFG_OK)
-    {
-        emit errorOccurred(gvfgErrorMessage("gvfg_set_channel_osd", status, handle_));
-        return;
-    }
-    osdSettings_ = std::move(settings);
+    updateOsdDiagnostics();
 }
 
-gvfg_status_t GvfgSource::applyOsdSettings(const OsdSettings &settings)
+gvfg_status_t GvfgSource::applyOsdSettings(uint32_t index, const OsdSettings &settings)
 {
     gvfg_channel_osd_config_t config{};
     config.text = settings.text.constData();
-    config.text_length = static_cast<uint32_t>(settings.text.size());
+    config.font_family = settings.fontFamily.constData();
     config.x = settings.x;
     config.y = settings.y;
     config.font_size_px = settings.fontSizePx;
     config.color_rgb = settings.colorRgb;
     osdDiagnosticEpoch_.fetch_add(1, std::memory_order_acq_rel);
-    const gvfg_status_t status = gvfg_set_channel_osd(handle_, GVFG_CHANNEL_0, &config);
+    auto status = gvfg_set_channel_osd(handle_, GVFG_CHANNEL_0, index, &config);
+    if (status == GVFG_OK && !settings.visible)
+        status = gvfg_set_channel_osd_visible(handle_, GVFG_CHANNEL_0, index, 0);
     if (status == GVFG_OK)
-    {
-        osdDiagnosticEnabled_.store(true, std::memory_order_relaxed);
-        osdDiagnosticVisible_.store(std::any_of(settings.text.cbegin(), settings.text.cend(),
-            [](char character) { return character != ' '; }), std::memory_order_relaxed);
-        osdDiagnosticTextWidth_.store(settings.textWidth, std::memory_order_relaxed);
-        osdDiagnosticTextHeight_.store(settings.textHeight, std::memory_order_relaxed);
-    }
+        storeOsdDiagnostic(index, &settings);
     osdDiagnosticEpoch_.fetch_add(1, std::memory_order_acq_rel);
     return status;
 }
 
-bool GvfgSource::clearOsd(QString *error)
+void GvfgSource::updateOsdDiagnostics()
 {
-    if (error)
-        error->clear();
     osdDiagnosticEpoch_.fetch_add(1, std::memory_order_acq_rel);
-    const gvfg_status_t status = handle_ ? gvfg_clear_channel_osd(handle_, GVFG_CHANNEL_0) : GVFG_OK;
+    for (uint32_t index = 0; index < osdSettings_.size(); ++index)
+        storeOsdDiagnostic(index, osdSettings_[index] ? &*osdSettings_[index] : nullptr);
+    osdDiagnosticEpoch_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void GvfgSource::storeOsdDiagnostic(uint32_t index, const OsdSettings *settings)
+{
+    auto &diagnostic = osdDiagnostics_[index];
+    diagnostic.configured.store(settings != nullptr, std::memory_order_relaxed);
+    diagnostic.visible.store(settings && settings->visible, std::memory_order_relaxed);
+    diagnostic.ink.store(settings && std::any_of(settings->text.cbegin(), settings->text.cend(),
+        [](char ch) { return ch != ' '; }), std::memory_order_relaxed);
+    diagnostic.width.store(settings ? settings->textWidth : 0, std::memory_order_relaxed);
+    diagnostic.height.store(settings ? settings->textHeight : 0, std::memory_order_relaxed);
+}
+
+bool GvfgSource::setOsdVisible(uint32_t index, bool visible, QString *error)
+{
+    if (error) error->clear();
+    if (index >= osdSettings_.size() || !osdSettings_[index])
+    {
+        if (error) *error = QStringLiteral("Apply this OSD before showing or hiding it.");
+        return false;
+    }
+    osdDiagnosticEpoch_.fetch_add(1, std::memory_order_acq_rel);
+    const auto status = handle_ ? gvfg_set_channel_osd_visible(handle_, GVFG_CHANNEL_0, index, visible ? 1 : 0) : GVFG_OK;
     if (status == GVFG_OK)
-        osdDiagnosticEnabled_.store(false, std::memory_order_relaxed);
+    {
+        osdSettings_[index]->visible = visible;
+        storeOsdDiagnostic(index, &*osdSettings_[index]);
+    }
     osdDiagnosticEpoch_.fetch_add(1, std::memory_order_acq_rel);
     if (status != GVFG_OK)
     {
-        if (error)
-            *error = gvfgErrorMessage("gvfg_clear_channel_osd", status, handle_);
+        if (error) *error = gvfgErrorMessage("gvfg_set_channel_osd_visible", status, handle_);
         return false;
     }
-    osdSettings_.reset();
+    updateOsdDiagnostics();
+    return true;
+}
+
+bool GvfgSource::clearOsd(uint32_t index, QString *error)
+{
+    if (error) error->clear();
+    if (index >= osdSettings_.size())
+        return false;
+    osdDiagnosticEpoch_.fetch_add(1, std::memory_order_acq_rel);
+    const auto status = handle_ ? gvfg_clear_channel_osd(handle_, GVFG_CHANNEL_0, index) : GVFG_OK;
+    if (status == GVFG_OK)
+    {
+        osdSettings_[index].reset();
+        storeOsdDiagnostic(index, nullptr);
+    }
+    osdDiagnosticEpoch_.fetch_add(1, std::memory_order_acq_rel);
+    if (status != GVFG_OK)
+    {
+        if (error) *error = gvfgErrorMessage("gvfg_clear_channel_osd", status, handle_);
+        return false;
+    }
+    updateOsdDiagnostics();
     osdSizeWarning_.clear();
     return true;
 }
@@ -344,7 +406,8 @@ QString gvfgErrorMessage(const char *apiName, gvfg_status_t status,
 void GvfgSource::close()
 {
     stop();
-    osdDiagnosticEnabled_.store(false, std::memory_order_relaxed);
+    for (auto &diagnostic : osdDiagnostics_)
+        diagnostic.configured.store(false, std::memory_order_relaxed);
     if (handle_)
     {
         gvfg_destroy(handle_);
@@ -356,7 +419,7 @@ void GvfgSource::close()
 }
 
 bool GvfgSource::start(void *previewHwnd, int deviceIndex,
-                       bool zeroCopyEnabled, bool audioEnabled)
+                       bool zeroCopyEnabled, bool audioEnabled, bool syncEnabled)
 {
     stop();
     if (!open(deviceIndex, zeroCopyEnabled))
@@ -410,9 +473,11 @@ bool GvfgSource::start(void *previewHwnd, int deviceIndex,
         }
     }
 
-    if (osdSettings_)
+    for (uint32_t index = 0; index < osdSettings_.size(); ++index)
     {
-        OsdSettings settings = *osdSettings_;
+        if (!osdSettings_[index])
+            continue;
+        OsdSettings settings = *osdSettings_[index];
         OsdPlacement placement;
         QString error;
         if (!normalizeOsdSettings(settings, &placement, &error))
@@ -424,15 +489,16 @@ bool GvfgSource::start(void *previewHwnd, int deviceIndex,
         // A setting saved without a known frame size may turn out not to fit.
         // Keep it pending; the SDK skips OSD, not video capture, in that case.
         reportOsdSizeWarning(placement);
-        st = applyOsdSettings(settings);
+        st = applyOsdSettings(index, settings);
         if (st != GVFG_OK)
         {
             emit errorOccurred(gvfgErrorMessage("gvfg_set_channel_osd", st, handle_));
             setPreview(nullptr);
             return false;
         }
-        osdSettings_ = std::move(settings);
+        osdSettings_[index] = std::move(settings);
     }
+    updateOsdDiagnostics();
 
     st = gvfg_start_channel(handle_, GVFG_CHANNEL_0);
     if (st != GVFG_OK)
@@ -447,7 +513,9 @@ bool GvfgSource::start(void *previewHwnd, int deviceIndex,
     playbackConfig.mode = audioEnabled ? GVFG_PLAYBACK_AUDIO_VIDEO : GVFG_PLAYBACK_VIDEO_ONLY;
     playbackConfig.audio_format = {audioFormat_.sample_rate, static_cast<uint16_t>(audioFormat_.channels),
                                   static_cast<uint16_t>(audioFormat_.bits_per_sample)};
-    const auto playbackStatus = gvfg_playback_start(playback_, &playbackConfig);
+    auto playbackStatus = gvfg_playback_set_sync_enabled(playback_, syncEnabled ? 1 : 0);
+    if (playbackStatus == GVFG_PLAYBACK_OK)
+        playbackStatus = gvfg_playback_start(playback_, &playbackConfig);
     if (playbackStatus != GVFG_PLAYBACK_OK)
     {
         emit errorOccurred(QStringLiteral("GVFG playback start failed: %1").arg(QString::fromUtf8(gvfg_playback_strerror(playbackStatus))));
@@ -859,10 +927,19 @@ void GvfgSource::readLoop()
         gvfg_frame_t frame{};
 #ifdef QT6_VIEWER_ENABLE_DELIVERY_DIAGNOSTICS
         const uint64_t osdEpochBefore = osdDiagnosticEpoch_.load(std::memory_order_acquire);
-        const bool osdRequested = osdDiagnosticEnabled_.load(std::memory_order_relaxed);
-        const bool osdVisible = osdDiagnosticVisible_.load(std::memory_order_relaxed);
-        const uint32_t osdTextWidth = osdDiagnosticTextWidth_.load(std::memory_order_relaxed);
-        const uint32_t osdTextHeight = osdDiagnosticTextHeight_.load(std::memory_order_relaxed);
+        bool osdRequested = false;
+        bool osdVisible = false;
+        std::array<uint32_t, GVFG_OSD_SLOT_COUNT> osdWidths{}, osdHeights{};
+        std::array<bool, GVFG_OSD_SLOT_COUNT> osdInk{};
+        for (uint32_t i = 0; i < osdDiagnostics_.size(); ++i)
+        {
+            const auto &d = osdDiagnostics_[i];
+            osdRequested = osdRequested || d.configured.load(std::memory_order_relaxed);
+            osdInk[i] = d.visible.load(std::memory_order_relaxed) && d.ink.load(std::memory_order_relaxed);
+            osdVisible = osdVisible || osdInk[i];
+            osdWidths[i] = d.width.load(std::memory_order_relaxed);
+            osdHeights[i] = d.height.load(std::memory_order_relaxed);
+        }
         gvfg_debug_frame_read_timing_t readTiming{};
         const auto &osdTiming = readTiming.osd;
         const gvfg_status_t st = handle_ ? gvfg_debug_read_channel_frame_profiled(
@@ -1023,9 +1100,13 @@ void GvfgSource::readLoop()
             {
                 int mode = osdTiming.osd_applied ? 1 : 0;
                 if (osdRequested && !osdTiming.osd_applied)
-                    mode = osdTextWidth > static_cast<uint32_t>(frame.width) ||
-                           osdTextHeight > static_cast<uint32_t>(frame.height) ? 2
-                         : !osdVisible ? 3 : 4;
+                {
+                    bool anyFits = false;
+                    for (uint32_t i = 0; i < osdInk.size(); ++i)
+                        anyFits = anyFits || (osdInk[i] && osdWidths[i] <= static_cast<uint32_t>(frame.width) &&
+                                              osdHeights[i] <= static_cast<uint32_t>(frame.height));
+                    mode = !osdVisible ? 3 : !anyFits ? 2 : 4;
+                }
                 if (deliveryBatch.epoch != osdEpochAfter || deliveryBatch.mode != mode ||
                     deliveryBatch.experimentFlags != experimentFlags ||
                     deliveryBatch.width != frame.width || deliveryBatch.height != frame.height ||

@@ -1,18 +1,19 @@
 #include "osddialog.h"
-
 #include "gvfg/gvfg_source.h"
-
 #include <QColorDialog>
+#include <QComboBox>
 #include <QDialogButtonBox>
 #include <QFormLayout>
+#include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QRegularExpressionValidator>
+#include <QSignalBlocker>
 #include <QSpinBox>
+#include <QTabWidget>
 #include <QVBoxLayout>
-
 #include <limits>
 
 OsdDialog::OsdDialog(GvfgSource *source, QWidget *parent)
@@ -21,132 +22,177 @@ OsdDialog::OsdDialog(GvfgSource *source, QWidget *parent)
     setObjectName(QStringLiteral("gvfgOsdTool"));
     setWindowTitle(tr("GVFG OSD Tool"));
     setAttribute(Qt::WA_DeleteOnClose, false);
-
-    text_ = new QLineEdit(QStringLiteral("GVFG OSD"), this);
-    text_->setMaxLength(static_cast<int>(GVFG_OSD_MAX_TEXT_CHARACTERS));
-    text_->setValidator(new QRegularExpressionValidator(
-        QRegularExpression(QStringLiteral("[ -~]{1,%1}")
-                               .arg(GVFG_OSD_MAX_TEXT_CHARACTERS)), text_));
-
-    x_ = new QSpinBox(this);
-    y_ = new QSpinBox(this);
-    for (QSpinBox *position : {x_, y_})
-        position->setRange(0, (std::numeric_limits<int>::max)());
-    x_->setValue(32);
-    y_->setValue(32);
-
-    fontSize_ = new QSpinBox(this);
-    fontSize_->setRange(1, 512);
-    fontSize_->setValue(48);
-
-    colorButton_ = new QPushButton(this);
-    updateColorButton();
-    connect(colorButton_, &QPushButton::clicked, this, &OsdDialog::chooseColor);
-
-    auto *form = new QFormLayout;
-    form->addRow(tr("English text"), text_);
-    form->addRow(tr("X"), x_);
-    form->addRow(tr("Y"), y_);
-    form->addRow(tr("Font size (px)"), fontSize_);
-    form->addRow(tr("Color"), colorButton_);
-
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
-    applyButton_ = buttons->addButton(tr("Apply OSD"), QDialogButtonBox::ApplyRole);
-    auto *clearButton = buttons->addButton(tr("Clear OSD"), QDialogButtonBox::ResetRole);
-    connect(applyButton_, &QPushButton::clicked, this, &OsdDialog::apply);
-    connect(clearButton, &QPushButton::clicked, this, &OsdDialog::clear);
-    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::hide);
-
-    boundsStatus_ = new QLabel(this);
-    boundsStatus_->setWordWrap(true);
-    status_ = new QLabel(tr("Apply OSD before or during capture. Settings are kept across Stop/Start."), this);
-    status_->setWordWrap(true);
-
     auto *layout = new QVBoxLayout(this);
-    layout->addLayout(form);
-    layout->addWidget(boundsStatus_);
-    layout->addWidget(status_);
+    auto *refresh = new QPushButton(tr("Refresh installed fonts"), this);
+    layout->addWidget(refresh);
+    connect(refresh, &QPushButton::clicked, this, &OsdDialog::refreshFonts);
+    auto *tabs = new QTabWidget(this);
+    layout->addWidget(tabs);
+    for (uint32_t i = 0; i < controls_.size(); ++i)
+    {
+        auto &c = controls_[i];
+        auto *page = new QWidget(tabs);
+        page->setObjectName(QStringLiteral("gvfgOsdPage"));
+        auto *pageLayout = new QVBoxLayout(page);
+        auto *form = new QFormLayout;
+        c.text = new QLineEdit(QStringLiteral("GVFG OSD %1").arg(i + 1), page);
+        c.text->setMaxLength(static_cast<int>(GVFG_OSD_MAX_TEXT_CHARACTERS));
+        c.text->setValidator(new QRegularExpressionValidator(
+            QRegularExpression(QStringLiteral("[ -~]{1,%1}").arg(GVFG_OSD_MAX_TEXT_CHARACTERS)), c.text));
+        c.font = new QComboBox(page);
+        c.x = new QSpinBox(page);
+        c.y = new QSpinBox(page);
+        for (auto *position : {c.x, c.y})
+            position->setRange(0, (std::numeric_limits<int>::max)());
+        c.x->setValue(i == 1 ? (std::numeric_limits<int>::max)() : 32);
+        c.y->setValue(i == 1 ? (std::numeric_limits<int>::max)() : 32);
+        c.fontSize = new QSpinBox(page);
+        c.fontSize->setRange(1, 512);
+        c.fontSize->setValue(48);
+        c.color = new QPushButton(page);
+        updateColorButton(i);
+        form->addRow(tr("English text"), c.text);
+        form->addRow(tr("Font"), c.font);
+        form->addRow(tr("Font size (px)"), c.fontSize);
+        form->addRow(tr("X"), c.x);
+        form->addRow(tr("Y"), c.y);
+        form->addRow(tr("Color"), c.color);
+        pageLayout->addLayout(form);
+        c.bounds = new QLabel(page);
+        c.bounds->setWordWrap(true);
+        c.status = new QLabel(tr("Apply saves and shows this OSD. Settings and visibility survive Stop/Start."), page);
+        c.status->setWordWrap(true);
+        pageLayout->addWidget(c.bounds);
+        pageLayout->addWidget(c.status);
+        auto *actions = new QHBoxLayout;
+        c.apply = new QPushButton(tr("Apply"), page);
+        auto *show = new QPushButton(tr("Show"), page);
+        auto *hide = new QPushButton(tr("Hide"), page);
+        auto *clear = new QPushButton(tr("Clear"), page);
+        for (auto *button : {c.apply, show, hide, clear}) actions->addWidget(button);
+        pageLayout->addLayout(actions);
+        tabs->addTab(page, tr("OSD %1").arg(i + 1));
+        connect(c.color, &QPushButton::clicked, this, [this, i]() { chooseColor(i); });
+        connect(c.apply, &QPushButton::clicked, this, [this, i]() { apply(i); });
+        connect(show, &QPushButton::clicked, this, [this, i]() { setVisible(i, true); });
+        connect(hide, &QPushButton::clicked, this, [this, i]() { setVisible(i, false); });
+        connect(clear, &QPushButton::clicked, this, [this, i]() { this->clear(i); });
+        connect(c.text, &QLineEdit::textChanged, this, [this, i]() { updatePlacement(i); });
+        connect(c.font, &QComboBox::currentTextChanged, this, [this, i]() { updatePlacement(i); });
+        connect(c.fontSize, &QSpinBox::valueChanged, this, [this, i]() { updatePlacement(i); });
+    }
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::hide);
     layout->addWidget(buttons);
-    setMinimumWidth(420);
-
-    connect(text_, &QLineEdit::textChanged, this, [this]() { updatePlacement(); });
-    connect(fontSize_, &QSpinBox::valueChanged, this, [this]() { updatePlacement(); });
     if (source_)
     {
-        connect(source_, &GvfgSource::osdFrameSizeChanged,
-                this, [this]() { updatePlacement(); });
+        connect(source_, &GvfgSource::osdFrameSizeChanged, this, [this]() {
+            for (uint32_t i = 0; i < controls_.size(); ++i) updatePlacement(i);
+        });
         connect(source_, &QObject::destroyed, this, [this]() {
             source_ = nullptr;
-            updatePlacement();
+            for (uint32_t i = 0; i < controls_.size(); ++i) updatePlacement(i);
         });
     }
-    updatePlacement();
+    setMinimumWidth(500);
+    refreshFonts();
 }
 
-void OsdDialog::chooseColor()
+void OsdDialog::refreshFonts()
 {
-    const QColor initial((colorRgb_ >> 16) & 0xffu,
-                         (colorRgb_ >> 8) & 0xffu,
-                         colorRgb_ & 0xffu);
+    gvfg_osd_font_list_t fonts{};
+    const auto status = gvfg_get_osd_fonts(&fonts);
+    for (uint32_t i = 0; i < controls_.size(); ++i)
+    {
+        auto &c = controls_[i];
+        const QString previous = c.font->currentText();
+        const QSignalBlocker blocker(c.font);
+        c.font->clear();
+        if (status == GVFG_OK)
+            for (uint32_t n = 0; n < fonts.count; ++n)
+                c.font->addItem(QString::fromUtf8(fonts.names[n]));
+        const int previousIndex = c.font->findText(previous);
+        const int arialIndex = c.font->findText(QStringLiteral("Arial"));
+        c.font->setCurrentIndex(previousIndex >= 0 ? previousIndex : arialIndex >= 0 ? arialIndex : 0);
+        if (status != GVFG_OK)
+            c.status->setText(tr("Unable to load fonts: %1").arg(QString::fromUtf8(gvfg_strerror(status))));
+        else if (!previous.isEmpty() && previousIndex < 0)
+            c.status->setText(tr("The previous font is unavailable. A replacement was selected; apply to update this OSD."));
+        updatePlacement(i);
+    }
+}
+
+void OsdDialog::chooseColor(uint32_t index)
+{
+    auto &c = controls_[index];
+    const QColor initial((c.colorRgb >> 16) & 0xffu, (c.colorRgb >> 8) & 0xffu, c.colorRgb & 0xffu);
     const QColor selected = QColorDialog::getColor(initial, this, tr("OSD Color"));
-    if (!selected.isValid())
-        return;
-    colorRgb_ = (static_cast<unsigned int>(selected.red()) << 16) |
-                (static_cast<unsigned int>(selected.green()) << 8) |
-                static_cast<unsigned int>(selected.blue());
-    updateColorButton();
+    if (!selected.isValid()) return;
+    c.colorRgb = (static_cast<uint32_t>(selected.red()) << 16) |
+                (static_cast<uint32_t>(selected.green()) << 8) | static_cast<uint32_t>(selected.blue());
+    updateColorButton(index);
 }
 
-void OsdDialog::apply()
+void OsdDialog::updateColorButton(uint32_t index)
 {
-    if (!updatePlacement())
-        return;
+    auto &c = controls_[index];
+    c.color->setText(QStringLiteral("#%1").arg(c.colorRgb, 6, 16, QLatin1Char('0')).toUpper());
+    const uint32_t brightness = 299u * ((c.colorRgb >> 16) & 0xffu) +
+                                587u * ((c.colorRgb >> 8) & 0xffu) +
+                                114u * (c.colorRgb & 0xffu);
+    c.color->setStyleSheet(QStringLiteral("background-color: #%1; color: %2;")
+        .arg(c.colorRgb, 6, 16, QLatin1Char('0'))
+        .arg(brightness >= 128000u ? QStringLiteral("#080e15") : QStringLiteral("#ffffff")));
+}
+
+void OsdDialog::apply(uint32_t index)
+{
+    if (!updatePlacement(index)) return;
+    auto &c = controls_[index];
     QString error;
-    if (!source_->setOsd(text_->text(), x_->value(), y_->value(),
-                         static_cast<uint32_t>(fontSize_->value()), colorRgb_, &error))
-    {
-        status_->setText(error);
-        return;
-    }
-    status_->setText(source_->isRunning()
-                         ? tr("OSD is enabled. Settings will also be applied on the next Start.")
-                         : tr("OSD settings are saved and will be applied on Start."));
+    if (!source_->setOsd(index, c.text->text(), c.font->currentText(), c.x->value(), c.y->value(),
+                         static_cast<uint32_t>(c.fontSize->value()), c.colorRgb, &error))
+        c.status->setText(error);
+    else
+        c.status->setText(tr("OSD is saved and shown; it will also be applied on the next Start."));
 }
 
-void OsdDialog::clear()
+void OsdDialog::clear(uint32_t index)
 {
     QString error;
-    if (!source_ || !source_->clearOsd(&error))
-    {
-        status_->setText(error.isEmpty() ? tr("GVFG source is unavailable.") : error);
-        return;
-    }
-    status_->setText(tr("OSD is disabled and will remain disabled on the next Start."));
+    if (!source_ || !source_->clearOsd(index, &error))
+        controls_[index].status->setText(error.isEmpty() ? tr("GVFG source is unavailable.") : error);
+    else
+        controls_[index].status->setText(tr("OSD settings and cached glyphs were cleared. Apply before showing again."));
 }
 
-void OsdDialog::updateColorButton()
+void OsdDialog::setVisible(uint32_t index, bool visible)
 {
-    colorButton_->setText(QStringLiteral("#%1").arg(colorRgb_, 6, 16, QLatin1Char('0')).toUpper());
-    colorButton_->setStyleSheet(QStringLiteral("background-color: #%1;")
-                                    .arg(colorRgb_, 6, 16, QLatin1Char('0')));
+    QString error;
+    if (!source_ || !source_->setOsdVisible(index, visible, &error))
+        controls_[index].status->setText(error.isEmpty() ? tr("GVFG source is unavailable.") : error);
+    else
+        controls_[index].status->setText(visible ? tr("OSD is shown using its saved settings.")
+                                               : tr("OSD is hidden. Settings and cached glyphs are retained."));
 }
 
-bool OsdDialog::updatePlacement()
+bool OsdDialog::updatePlacement(uint32_t index)
 {
+    auto &c = controls_[index];
     if (!source_)
     {
-        boundsStatus_->setText(tr("GVFG source is unavailable."));
-        applyButton_->setEnabled(false);
+        c.bounds->setText(tr("GVFG source is unavailable."));
+        c.apply->setEnabled(false);
         return false;
     }
 
     GvfgSource::OsdPlacement placement;
     QString error;
-    if (!source_->osdPlacement(text_->text(), static_cast<uint32_t>(fontSize_->value()),
+    if (!source_->osdPlacement(c.text->text(), c.font->currentText(), static_cast<uint32_t>(c.fontSize->value()),
                                &placement, &error))
     {
-        boundsStatus_->setText(error.isEmpty() ? tr("Unable to measure OSD text.") : error);
-        applyButton_->setEnabled(false);
+        c.bounds->setText(error.isEmpty() ? tr("Unable to measure OSD text.") : error);
+        c.apply->setEnabled(false);
         return false;
     }
 
@@ -155,14 +201,14 @@ bool OsdDialog::updatePlacement()
                                  .arg(placement.textSize.height());
     if (!placement.frameKnown())
     {
-        x_->setEnabled(true);
-        y_->setEnabled(true);
-        x_->setRange(0, (std::numeric_limits<int>::max)());
-        y_->setRange(0, (std::numeric_limits<int>::max)());
-        boundsStatus_->setText(
+        c.x->setEnabled(true);
+        c.y->setEnabled(true);
+        c.x->setRange(0, (std::numeric_limits<int>::max)());
+        c.y->setRange(0, (std::numeric_limits<int>::max)());
+        c.bounds->setText(
             textSize + QLatin1Char('\n') +
             tr("Frame size is not yet known. Apply saves X/Y; they will be adjusted when Start determines the frame size."));
-        applyButton_->setEnabled(true);
+        c.apply->setEnabled(true);
         return true;
     }
 
@@ -170,30 +216,30 @@ bool OsdDialog::updatePlacement()
     {
         // There is no valid placement. Preserve the draft coordinates instead
         // of clamping them to zero while the source keeps its pending values.
-        x_->setEnabled(false);
-        y_->setEnabled(false);
-        boundsStatus_->setText(
+        c.x->setEnabled(false);
+        c.y->setEnabled(false);
+        c.bounds->setText(
             tr("Frame: %1 x %2 px. %3\nText does not fit the frame. Reduce the font size or shorten the text. X/Y are retained until the text fits.")
                 .arg(placement.frameSize.width())
                 .arg(placement.frameSize.height())
                 .arg(textSize));
-        applyButton_->setEnabled(false);
+        c.apply->setEnabled(false);
         return false;
     }
 
-    x_->setEnabled(true);
-    y_->setEnabled(true);
+    c.x->setEnabled(true);
+    c.y->setEnabled(true);
     const int maximumX = placement.frameSize.width() - placement.textSize.width();
     const int maximumY = placement.frameSize.height() - placement.textSize.height();
-    x_->setRange(0, maximumX);
-    y_->setRange(0, maximumY);
+    c.x->setRange(0, maximumX);
+    c.y->setRange(0, maximumY);
     const QString bounds = tr("Frame: %1 x %2 px. %3\nX: 0..%4; Y: 0..%5.")
                          .arg(placement.frameSize.width())
                          .arg(placement.frameSize.height())
                          .arg(textSize)
                          .arg(maximumX)
                          .arg(maximumY);
-    boundsStatus_->setText(bounds);
-    applyButton_->setEnabled(true);
+    c.bounds->setText(bounds);
+    c.apply->setEnabled(true);
     return true;
 }

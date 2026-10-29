@@ -109,6 +109,7 @@ private:
     bool drainPackets(bool force, std::string *error);
     bool writeMuxPacket(bool audio, AVPacket *packet, std::string *error);
     bool nextSegment(int64_t origin_ns, std::string *error);
+    bool finishPendingSegment(bool wait, std::string *error);
     unsigned segment_index_ = 1;
     uint64_t segment_payload_bytes_ = 0;
     int64_t segment_origin_ns_ = 0;

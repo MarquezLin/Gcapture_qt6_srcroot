@@ -17,6 +17,17 @@ The source tree is intentionally limited to these runtime paths:
 Legacy low-level hardware backend source is not part of this project. GVFG
 hardware access lives behind the external GVFG SDK.
 
+## RAW Pixel Inspector and DICOM Viewer
+
+- **Reset View** fits the complete image within the view, centers it and clears
+  panning. The fitted view follows window resizing without enlarging small images.
+- **100%** displays the original pixel size for inspection. Manual zoom/pan is
+  preserved when resizing until Reset View is pressed.
+- **Fullscreen (F11)** or **F11** shows only the image in fullscreen, hiding all
+  file, format/series, windowing, pixel-information and bottom controls.
+  **Esc** exits fullscreen and restores the previous window state; in windowed
+  mode, Esc retains its normal dialog-close behavior.
+
 ## Build
 
 Recommended flow:
@@ -25,6 +36,12 @@ Recommended flow:
 2. Select a Desktop Qt 6 MSVC 64-bit kit.
 3. Configure.
 4. Build `qt6_viewer` or `all`.
+
+After changing shared class layouts or public SDK headers, rebuild the SDK first,
+then clean and rebuild the viewer. Mixing old and new object files can corrupt
+memory even when linking succeeds. Deploy matching SDK headers, import libraries
+and runtime DLLs; an ordinary incremental Build is insufficient if header
+dependencies were not tracked correctly.
 
 Build outputs are written under the CMake build directory:
 
@@ -47,12 +64,32 @@ Qt／SDK log；GUI log 面板、`logs/` 下的 log 檔案維持不變。
 Qt Creator 中的訊息仍由 Application Output 顯示；是否另開 Console 視窗取決於
 IDE 的執行設定。關閉 Console 視窗可能結束整個程式，請用 GUI 正常離開。
 
+### 兩組 OSD 與字型選擇
+
+GVFG OSD Tool 提供 OSD 1／OSD 2 分頁，各自設定文字、Windows 已安裝字型、大小、
+顏色及位置。Apply 儲存並顯示該組；Show／Hide 保留設定及字圖；Clear 清除該組設定。
+停止再開始時還原各組設定與隱藏狀態。兩組重疊時 OSD 2 在上方。
+OSD 1 預設為 `(32, 32)`；OSD 2 預設落在可完整容納文字框的右下角，
+即 `X = frame.width - text.width`、`Y = frame.height - text.height`。
+實作只設定較大的初始 X／Y，再沿用既有範圍限制；不是持續跟隨右下角的錨定模式。
+之後仍可手動修改位置。影像尺寸未知時，要等量測到影像尺寸才能取得實際右下角座標。
+兩個分頁及數字欄位使用一致的深色樣式；顏色按鈕依底色切換黑／白文字。
+安裝新字型後按 Refresh installed fonts；字型名稱支援 UTF-8，文字目前仍限每組
+32 個可列印 ASCII 字元。不存在的字型不會靜默替換；重新整理發現原字型消失時，
+會提示已選擇替代字型，須再 Apply 才更新實際 OSD。
+請搭配新 OSD API 的 gvfg.dll／import library 重新編譯，不可混用舊 DLL。
+
+錄影分段的舊檔 trailer／close 由單一背景工作完成；下一次分段及 Stop 會等待尚未完成的
+工作並回報錯誤。開啟新檔與一般寫入仍可能等待儲存裝置，並非所有錄影 I/O 都是非同步。
+完整限制與既有驗證紀錄見 [Recording segment limits](sdk/recording/RECORDING_SEGMENTS.md)。
+
 ### OSD frame 交付耗時診斷
 
 Windows 下 `GVFG_VIEWER_ENABLE_CONSOLE=ON` 時，同時編入 GVFG frame 交付診斷；
 設為 `OFF` 就不編入計時輸出路徑。分段計時使用新增的內部
 `gvfg_debug_read_channel_frame_profiled()`；請先重新編譯 GVFG SDK 的 `gvfg.dll`／`gvfg.lib`，
-再編譯 Viewer。客戶用的 `gvfg_capture.h` 與 frame ABI 不變。
+再編譯 Viewer。計時診斷本身不改變 frame ABI；SDK 3.0.0 的 OSD 設定與函式介面
+另有 breaking change，須連同新版標頭重新編譯。
 Start 後從既有 Qt log、Console、GUI log 面板與 log 檔案查看：
 
 ```text
@@ -138,6 +175,13 @@ GVFG_Standalone/GVFG_SDK/
 
 GPU frame-to-buffer conversion is exported directly by `gvfg.dll` through
 `gvfg_gpu_convert_to_buffer()` in `gvfg_capture.h`.
+
+For GVFG preview, **A/V sync** controls synchronization between the displayed
+video and monitored audio. It is checked by default; uncheck it for independent
+playback. Choose the setting before Start (it is disabled while capturing or
+when audio monitoring is off). The existing external master clock remains the
+fixed synchronization mode. This setting does not change recording timestamps
+or the recorder's audio compensation, and is hidden for DirectShow.
 
 If the GVFG playback audio output fails, monitoring is disabled and a single
 non-modal warning is shown. Video capture and recording continue, including

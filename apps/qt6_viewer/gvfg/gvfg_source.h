@@ -13,6 +13,7 @@
 #include "backend/capture_source.h"
 
 #include <atomic>
+#include <array>
 #include <condition_variable>
 #include <chrono>
 #include <cstddef>
@@ -67,18 +68,19 @@ public:
     CaptureBackend backend() const override { return CaptureBackend::Gvfg; }
     void close() override;
     bool start(void *previewHwnd, int deviceIndex,
-               bool zeroCopyEnabled, bool audioEnabled);
+               bool zeroCopyEnabled, bool audioEnabled, bool syncEnabled);
     bool setPreview(void *previewHwnd);
     void stop() override;
     bool isOpen() const override { return handle_ != nullptr; }
     int openedDeviceIndex() const { return openedDeviceIndex_; }
     bool zeroCopyEnabled() const { return zeroCopyEnabled_; }
     bool setVideoFormat(gvfg_pixel_format_t format);
-    bool osdPlacement(const QString &text, uint32_t fontSizePx,
+    bool osdPlacement(const QString &text, const QString &fontFamily, uint32_t fontSizePx,
                       OsdPlacement *placement, QString *error) const;
-    bool setOsd(const QString &text, int x, int y, uint32_t fontSizePx,
+    bool setOsd(uint32_t index, const QString &text, const QString &fontFamily, int x, int y, uint32_t fontSizePx,
                 uint32_t colorRgb, QString *error);
-    bool clearOsd(QString *error);
+    bool clearOsd(uint32_t index, QString *error);
+    bool setOsdVisible(uint32_t index, bool visible, QString *error);
     void pollEvents();
     bool refreshSignalStatus();
     bool isRunning() const override { return running_; }
@@ -113,6 +115,8 @@ private:
     struct OsdSettings
     {
         QByteArray text;
+        QByteArray fontFamily;
+        bool visible = true;
         int x = 0;
         int y = 0;
         uint32_t fontSizePx = 0;
@@ -121,7 +125,9 @@ private:
         uint32_t textHeight = 0;
     };
 
-    gvfg_status_t applyOsdSettings(const OsdSettings &settings);
+    gvfg_status_t applyOsdSettings(uint32_t index, const OsdSettings &settings);
+    void updateOsdDiagnostics();
+    void storeOsdDiagnostic(uint32_t index, const OsdSettings *settings);
     bool normalizeOsdSettings(OsdSettings &settings, OsdPlacement *placement,
                               QString *error) const;
     void adjustOsdForFrameSize();
@@ -139,15 +145,17 @@ private:
     int openedDeviceIndex_ = -1;
     bool zeroCopyEnabled_ = false;
     // Applied UI settings outlive SDK sessions, including Stop and failed Start.
-    std::optional<OsdSettings> osdSettings_;
+    std::array<std::optional<OsdSettings>, GVFG_OSD_SLOT_COUNT> osdSettings_;
     QString osdSizeWarning_;
     // Even epoch = stable; odd = a GUI-thread OSD API call is in progress.
     // readLoop never reads GUI-owned osdSettings_ directly.
     std::atomic<uint64_t> osdDiagnosticEpoch_{0};
-    std::atomic_bool osdDiagnosticEnabled_{false};
-    std::atomic_bool osdDiagnosticVisible_{false};
-    std::atomic<uint32_t> osdDiagnosticTextWidth_{0};
-    std::atomic<uint32_t> osdDiagnosticTextHeight_{0};
+    struct OsdDiagnostic
+    {
+        std::atomic_bool configured{false}, visible{false}, ink{false};
+        std::atomic<uint32_t> width{0}, height{0};
+    };
+    std::array<OsdDiagnostic, GVFG_OSD_SLOT_COUNT> osdDiagnostics_;
     mutable std::mutex signalMutex_;
     std::condition_variable signalCv_;
     std::atomic_bool signalConnected_{false};

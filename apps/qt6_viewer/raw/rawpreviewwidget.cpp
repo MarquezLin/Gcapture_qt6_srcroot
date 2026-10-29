@@ -121,8 +121,26 @@ void RawPreviewWidget::setHexadecimal(bool enabled)
 
 void RawPreviewWidget::resetView()
 {
+    fitToWindow_ = true;
+    zoom_ = 1.0;
+    if (!preview_.isNull())
+        zoom_ = qMin(1.0, qMin(double(width()) / preview_.width(),
+                              double(height()) / preview_.height()));
+    pan_ = {};
+    panning_ = false;
+    unsetCursor();
+    emit zoomChanged(zoom_);
+    updateD3dSurfaceGeometry();
+    update();
+}
+
+void RawPreviewWidget::actualSize()
+{
+    fitToWindow_ = false;
     zoom_ = 1.0;
     pan_ = {};
+    panning_ = false;
+    unsetCursor();
     emit zoomChanged(zoom_);
     updateD3dSurfaceGeometry();
     update();
@@ -198,6 +216,8 @@ void RawPreviewWidget::updateD3dSurfaceGeometry()
 void RawPreviewWidget::showEvent(QShowEvent *event)
 {
     QWidget::showEvent(event);
+    if (fitToWindow_)
+        resetView();
     // openFile() runs before the Inspector dialog is shown.  Do not create or
     // present a swapchain while Qt is still realizing and laying out this
     // native child HWND.
@@ -307,6 +327,7 @@ void RawPreviewWidget::wheelEvent(QWheelEvent *event)
 {
     if (event->angleDelta().y() == 0)
         return;
+    fitToWindow_ = false;
     const QPointF anchor = event->position();
     const QPointF oldTopLeft = imageTopLeft();
     const QPointF imagePoint = (anchor - oldTopLeft) / zoom_;
@@ -335,6 +356,8 @@ void RawPreviewWidget::mouseMoveEvent(QMouseEvent *event)
     if (panning_)
     {
         const QPoint now = event->position().toPoint();
+        if (now != lastMouse_)
+            fitToWindow_ = false;
         pan_ += now - lastMouse_;
         lastMouse_ = now;
         updateD3dSurfaceGeometry();
@@ -371,7 +394,10 @@ void RawPreviewWidget::mouseMoveEvent(QMouseEvent *event)
 void RawPreviewWidget::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
-    updateD3dSurfaceGeometry();
+    if (fitToWindow_)
+        resetView();
+    else
+        updateD3dSurfaceGeometry();
 }
 
 void RawPreviewWidget::mouseReleaseEvent(QMouseEvent *event)

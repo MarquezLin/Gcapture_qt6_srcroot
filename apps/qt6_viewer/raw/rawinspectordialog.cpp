@@ -16,6 +16,7 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QSignalBlocker>
+#include <QShortcut>
 #include <QSpinBox>
 #include <QVBoxLayout>
 
@@ -78,9 +79,16 @@ RawInspectorDialog::RawInspectorDialog(QWidget *parent) : QDialog(parent)
     auto *bottom = new QHBoxLayout;
     zoomLabel_ = new QLabel(QStringLiteral("Zoom: 1.00x"), this);
     auto *reset = new QPushButton(QStringLiteral("Reset View"), this);
+    reset->setToolTip(QStringLiteral("Fit the complete image to the window and reset panning."));
+    auto *actualSize = new QPushButton(QStringLiteral("100%"), this);
+    actualSize->setToolTip(QStringLiteral("Display at original pixel size and center the image."));
+    auto *fullscreen = new QPushButton(QStringLiteral("Fullscreen (F11)"), this);
+    fullscreen->setToolTip(QStringLiteral("Show only the image in fullscreen. F11 or Esc returns to the previous window."));
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
     bottom->addWidget(zoomLabel_);
     bottom->addWidget(reset);
+    bottom->addWidget(actualSize);
+    bottom->addWidget(fullscreen);
     bottom->addStretch();
     bottom->addWidget(buttons);
     layout->addLayout(bottom);
@@ -98,6 +106,43 @@ RawInspectorDialog::RawInspectorDialog(QWidget *parent) : QDialog(parent)
     connect(viewer_, &RawPreviewWidget::zoomChanged, this, [this](double zoom)
             { zoomLabel_->setText(QStringLiteral("Zoom: %1x").arg(zoom, 0, 'f', 2)); });
     connect(reset, &QPushButton::clicked, viewer_, &RawPreviewWidget::resetView);
+    connect(actualSize, &QPushButton::clicked, viewer_, &RawPreviewWidget::actualSize);
+    auto *fullscreenShortcut = new QShortcut(QKeySequence(Qt::Key_F11), this);
+    auto *exitFullscreenShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), this);
+    exitFullscreenShortcut->setEnabled(false);
+    const QMargins windowedMargins = layout->contentsMargins();
+    const int windowedSpacing = layout->spacing();
+    const auto toggleFullscreen = [this, layout, fullscreen, exitFullscreenShortcut,
+                                   windowedMargins, windowedSpacing]() {
+        const bool entering = !isFullScreen();
+        if (entering)
+        {
+            windowedState_ = windowState();
+            windowedGeometry_ = geometry();
+        }
+
+        fullscreen->setText(entering ? QStringLiteral("Exit Fullscreen (F11)")
+                                    : QStringLiteral("Fullscreen (F11)"));
+        // All controls are direct children; the preview owns its native surface.
+        for (QWidget *child : findChildren<QWidget *>(QString(), Qt::FindDirectChildrenOnly))
+            if (child != viewer_)
+                child->setVisible(!entering);
+        layout->setContentsMargins(entering ? QMargins() : windowedMargins);
+        layout->setSpacing(entering ? 0 : windowedSpacing);
+        if (entering)
+            showFullScreen();
+        else
+        {
+            setWindowState(windowedState_);
+            if (!(windowedState_ & Qt::WindowMaximized))
+                setGeometry(windowedGeometry_);
+        }
+        viewer_->setFocus();
+        exitFullscreenShortcut->setEnabled(isFullScreen());
+    };
+    connect(fullscreen, &QPushButton::clicked, this, toggleFullscreen);
+    connect(fullscreenShortcut, &QShortcut::activated, this, toggleFullscreen);
+    connect(exitFullscreenShortcut, &QShortcut::activated, this, toggleFullscreen);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
 }
 bool RawInspectorDialog::openFile(
