@@ -30,6 +30,7 @@ private:
     void refreshFonts();
     void chooseColor(uint32_t index);
     void apply(uint32_t index);
+    void exportBmp(uint32_t index);
     void clear(uint32_t index);
     void setVisible(uint32_t index, bool visible);
     void updateColorButton(uint32_t index);

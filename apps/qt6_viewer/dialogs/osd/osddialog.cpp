@@ -3,14 +3,18 @@
 #include <QColorDialog>
 #include <QComboBox>
 #include <QDialogButtonBox>
+#include <QFileDialog>
 #include <QFormLayout>
 #include <QHBoxLayout>
+#include <QImage>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPainter>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QRegularExpressionValidator>
 #include <QSignalBlocker>
+#include <QSaveFile>
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QVBoxLayout>
@@ -71,12 +75,15 @@ OsdDialog::OsdDialog(GvfgSource *source, QWidget *parent)
         auto *clear = new QPushButton(tr("Clear"), page);
         for (auto *button : {c.apply, show, hide, clear}) actions->addWidget(button);
         pageLayout->addLayout(actions);
+        auto *exportBitmap = new QPushButton(tr("Export checkerboard BMP..."), page);
+        pageLayout->addWidget(exportBitmap);
         tabs->addTab(page, tr("OSD %1").arg(i + 1));
         connect(c.color, &QPushButton::clicked, this, [this, i]() { chooseColor(i); });
         connect(c.apply, &QPushButton::clicked, this, [this, i]() { apply(i); });
         connect(show, &QPushButton::clicked, this, [this, i]() { setVisible(i, true); });
         connect(hide, &QPushButton::clicked, this, [this, i]() { setVisible(i, false); });
         connect(clear, &QPushButton::clicked, this, [this, i]() { this->clear(i); });
+        connect(exportBitmap, &QPushButton::clicked, this, [this, i]() { exportBmp(i); });
         connect(c.text, &QLineEdit::textChanged, this, [this, i]() { updatePlacement(i); });
         connect(c.font, &QComboBox::currentTextChanged, this, [this, i]() { updatePlacement(i); });
         connect(c.fontSize, &QSpinBox::valueChanged, this, [this, i]() { updatePlacement(i); });
@@ -155,6 +162,72 @@ void OsdDialog::apply(uint32_t index)
         c.status->setText(error);
     else
         c.status->setText(tr("OSD is saved and shown; it will also be applied on the next Start."));
+}
+
+void OsdDialog::exportBmp(uint32_t index)
+{
+    auto &c = controls_[index];
+    // Pick a path before rendering: a nested dialog event loop must not borrow
+    // an SDK snapshot that another render on the GUI thread could invalidate.
+    QString path = QFileDialog::getSaveFileName(this, tr("Export OSD checkerboard preview"),
+        QStringLiteral("osd_%1.bmp").arg(index + 1), tr("Bitmap (*.bmp)"));
+    if (path.isEmpty()) return;
+    if (!path.endsWith(QStringLiteral(".bmp"), Qt::CaseInsensitive)) path += QStringLiteral(".bmp");
+
+    const QByteArray text = c.text->text().toLatin1();
+    const QByteArray font = c.font->currentText().toUtf8();
+    gvfg_channel_osd_config_t config{};
+    config.text = text.constData();
+    config.font_family = font.constData();
+    config.font_size_px = static_cast<uint32_t>(c.fontSize->value());
+    config.color_rgb = c.colorRgb;
+    gvfg_osd_bitmap_t bitmap{};
+    const auto result = gvfg_render_osd_bgra(&config, &bitmap);
+    if (result != GVFG_OK)
+    {
+        c.status->setText(tr("Unable to render bitmap: %1").arg(QString::fromUtf8(gvfg_strerror(result))));
+        return;
+    }
+
+    // On Windows, ARGB32_Premultiplied is stored as B,G,R,A bytes.
+    // This is a read-only view: keep the SDK's original pixels intact.
+    const QImage glyph(bitmap.data, static_cast<int>(bitmap.width), static_cast<int>(bitmap.height),
+                       static_cast<qsizetype>(bitmap.stride), QImage::Format_ARGB32_Premultiplied);
+    QImage preview(glyph.size(), QImage::Format_RGB32);
+    if (glyph.isNull() || preview.isNull())
+    {
+        c.status->setText(tr("Unable to allocate BMP preview."));
+        return;
+    }
+    {
+        QPainter painter(&preview);
+        constexpr int tileSize = 16;
+        for (int y = 0; y < preview.height(); y += tileSize)
+            for (int x = 0; x < preview.width(); x += tileSize)
+                painter.fillRect(x, y, tileSize, tileSize,
+                    ((x / tileSize + y / tileSize) & 1) ? QColor(176, 176, 176) : QColor(224, 224, 224));
+        painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+        painter.drawImage(0, 0, glyph);
+    }
+
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly))
+    {
+        c.status->setText(tr("Unable to save BMP: %1").arg(file.errorString()));
+        return;
+    }
+    if (!preview.save(&file, "BMP"))
+    {
+        c.status->setText(tr("Unable to write BMP: %1").arg(file.errorString()));
+        return;
+    }
+    if (!file.commit())
+    {
+        c.status->setText(tr("Unable to save BMP: %1").arg(file.errorString()));
+        return;
+    }
+    c.status->setText(tr("Saved OSD %1: %2 x %3 px on a checkerboard background.\n%4")
+        .arg(index + 1).arg(bitmap.width).arg(bitmap.height).arg(path));
 }
 
 void OsdDialog::clear(uint32_t index)

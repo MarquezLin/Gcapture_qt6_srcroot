@@ -165,8 +165,6 @@ The expected external layout is:
 GVFG_Standalone/GVFG_SDK/
   sdk/gvfg/include/gvfg_capture.h
   helpers/gvfg_playback/include/gvfg_playback.h
-  helpers/gvfg_preview/include/gvfg_preview.h
-  helpers/gvfg_audio_playback/include/gvfg_audio_playback.h
   build/<config>/bin/gvfg.dll
   build/<config>/bin/gvfg_playback.dll
   build/<config>/lib/gvfg.lib

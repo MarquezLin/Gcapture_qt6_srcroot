@@ -8,7 +8,6 @@
 #include <QStringList>
 
 #include <gvfg_capture.h>
-#include <gvfg_preview.h>
 #include <gvfg_playback.h>
 #include "backend/capture_source.h"
 

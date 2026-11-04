@@ -130,7 +130,7 @@ if (WIN32)
   set_target_properties(gvfg_playback PROPERTIES
     IMPORTED_LOCATION "${_gvfg_build_dir}/bin/gvfg_playback.dll"
     IMPORTED_IMPLIB "${_gvfg_build_dir}/lib/gvfg_playback.lib"
-    INTERFACE_INCLUDE_DIRECTORIES "${GVFG_STANDALONE_ROOT}/helpers/gvfg_audio_playback/include;${GVFG_STANDALONE_ROOT}/helpers/gvfg_playback/include;${GVFG_STANDALONE_ROOT}/helpers/gvfg_preview/include"
+    INTERFACE_INCLUDE_DIRECTORIES "${GVFG_STANDALONE_ROOT}/helpers/gvfg_playback/include"
   )
 
   message(STATUS "Using external GVFG SDK: ${_gvfg_build_dir}")
