@@ -28,7 +28,7 @@ private:
     void refreshFileNavigation();
 
     QString path_;
-    QStringList siblingRawFiles_;
+    QStringList siblingFiles_;
     int currentFileIndex_ = -1;
     Qt::WindowStates windowedState_ = Qt::WindowNoState;
     QRect windowedGeometry_;
@@ -44,6 +44,7 @@ private:
     QCheckBox *hexCheck_ = nullptr;
     QPushButton *previousFileButton_ = nullptr;
     QPushButton *nextFileButton_ = nullptr;
+    QPushButton *reloadButton_ = nullptr;
 };
 
 #endif

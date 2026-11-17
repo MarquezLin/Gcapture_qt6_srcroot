@@ -256,6 +256,11 @@ if (WIN32 AND GVFG_VIEWER_ENABLE_CONSOLE)
   # Equivalent to qmake CONFIG += console. Keep the existing main() and
   # message handler: Qt logs already flow to stdout/stderr and the log file.
   set_target_properties(qt6_viewer PROPERTIES WIN32_EXECUTABLE FALSE)
+endif()
+
+option(GVFG_VIEWER_ENABLE_DELIVERY_DIAGNOSTICS
+  "Log per-300-frame OSD delivery timing reports" OFF)
+if (WIN32 AND GVFG_VIEWER_ENABLE_DELIVERY_DIAGNOSTICS)
   target_compile_definitions(qt6_viewer PRIVATE QT6_VIEWER_ENABLE_DELIVERY_DIAGNOSTICS)
 endif()
 

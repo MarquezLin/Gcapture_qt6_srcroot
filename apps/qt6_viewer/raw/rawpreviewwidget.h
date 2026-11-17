@@ -15,6 +15,7 @@ public:
     ~RawPreviewWidget() override;
 
     void setFrame(const RawFrame *frame);
+    void setTiffImage(const QImage &image);
 
     void setDicomFrame(
         const DicomFrame *frame,
@@ -45,6 +46,7 @@ private:
         const QPointF &widgetPos) const;
 
     QPointF imageTopLeft() const;
+    QString tiffSampleText(int x, int y, bool multiline) const;
 
     void updateD3dPreview();
     void updateD3dSurfaceGeometry();
@@ -58,6 +60,7 @@ private:
     QWidget *d3dSurface_ = nullptr;
     void *previewHandle_ = nullptr;
     bool d3dReady_ = false;
+    bool d3dFramePresented_ = false;
 
     double zoom_ = 1.0;
     bool fitToWindow_ = true;

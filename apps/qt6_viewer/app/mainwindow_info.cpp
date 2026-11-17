@@ -506,6 +506,9 @@ void MainWindow::updateRuntimeStatusUi()
         ui->checkGvfgAvSync->setEnabled(gvfgSelected && !gvfgStreamActive &&
                                       ui->checkAudioMonitoring && ui->checkAudioMonitoring->isChecked());
     }
+    ui->labelRecordingAudioOffset->setVisible(gvfgSelected);
+    ui->spinRecordingAudioOffset->setVisible(gvfgSelected);
+    ui->spinRecordingAudioOffset->setEnabled(gvfgSelected && !recording_);
     if (ui->labelGvfgVolume)
         ui->labelGvfgVolume->setVisible(gvfgSelected);
     if (ui->sliderGvfgVolume)

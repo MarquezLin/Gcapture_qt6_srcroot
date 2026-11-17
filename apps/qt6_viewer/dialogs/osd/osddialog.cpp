@@ -75,19 +75,58 @@ OsdDialog::OsdDialog(GvfgSource *source, QWidget *parent)
         auto *clear = new QPushButton(tr("Clear"), page);
         for (auto *button : {c.apply, show, hide, clear}) actions->addWidget(button);
         pageLayout->addLayout(actions);
-        auto *exportBitmap = new QPushButton(tr("Export checkerboard BMP..."), page);
-        pageLayout->addWidget(exportBitmap);
         tabs->addTab(page, tr("OSD %1").arg(i + 1));
         connect(c.color, &QPushButton::clicked, this, [this, i]() { chooseColor(i); });
         connect(c.apply, &QPushButton::clicked, this, [this, i]() { apply(i); });
         connect(show, &QPushButton::clicked, this, [this, i]() { setVisible(i, true); });
         connect(hide, &QPushButton::clicked, this, [this, i]() { setVisible(i, false); });
         connect(clear, &QPushButton::clicked, this, [this, i]() { this->clear(i); });
-        connect(exportBitmap, &QPushButton::clicked, this, [this, i]() { exportBmp(i); });
         connect(c.text, &QLineEdit::textChanged, this, [this, i]() { updatePlacement(i); });
         connect(c.font, &QComboBox::currentTextChanged, this, [this, i]() { updatePlacement(i); });
         connect(c.fontSize, &QSpinBox::valueChanged, this, [this, i]() { updatePlacement(i); });
     }
+    auto *sizeRow = new QHBoxLayout;
+    sizeRow->addWidget(new QLabel(tr("Export size"), this));
+    exportSizeMode_ = new QComboBox(this);
+    exportSizeMode_->addItem(tr("Match Video"), false);
+    exportSizeMode_->addItem(tr("Custom"), true);
+    sizeRow->addWidget(exportSizeMode_);
+    exportWidth_ = new QSpinBox(this);
+    exportHeight_ = new QSpinBox(this);
+    exportWidth_->setAccessibleName(tr("Export width"));
+    exportHeight_->setAccessibleName(tr("Export height"));
+    for (auto *dimension : {exportWidth_, exportHeight_})
+    {
+        dimension->setRange(1, 8192);
+        dimension->setSuffix(tr(" px"));
+        dimension->setEnabled(false);
+    }
+    exportWidth_->setValue(1920);
+    exportHeight_->setValue(1080);
+    sizeRow->addWidget(exportWidth_);
+    sizeRow->addWidget(new QLabel(QStringLiteral("×"), this));
+    sizeRow->addWidget(exportHeight_);
+    layout->addLayout(sizeRow);
+    connect(exportSizeMode_, &QComboBox::currentIndexChanged, this, [this]() {
+        const bool custom = exportSizeMode_->currentData().toBool();
+        exportWidth_->setEnabled(custom);
+        exportHeight_->setEnabled(custom);
+    });
+    auto *exportRow = new QHBoxLayout;
+    exportSlots_ = new QComboBox(this);
+    exportSlots_->addItem(tr("Both OSDs"), 3);
+    exportSlots_->addItem(tr("OSD 1 only"), 1);
+    exportSlots_->addItem(tr("OSD 2 only"), 2);
+    exportSlots_->setAccessibleName(tr("OSDs to export"));
+    exportRow->addWidget(exportSlots_);
+    auto *exportBitmap = new QPushButton(tr("Export full-frame checkerboard BMP..."), this);
+    exportBitmap->setToolTip(tr("Export the selected tabs' current settings. Blank text is omitted."));
+    exportRow->addWidget(exportBitmap, 1);
+    layout->addLayout(exportRow);
+    connect(exportBitmap, &QPushButton::clicked, this, &OsdDialog::exportBmp);
+    exportStatus_ = new QLabel(this);
+    exportStatus_->setWordWrap(true);
+    layout->addWidget(exportStatus_);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::hide);
     layout->addWidget(buttons);
@@ -164,28 +203,61 @@ void OsdDialog::apply(uint32_t index)
         c.status->setText(tr("OSD is saved and shown; it will also be applied on the next Start."));
 }
 
-void OsdDialog::exportBmp(uint32_t index)
+QSize OsdDialog::exportSize() const
 {
-    auto &c = controls_[index];
+    if (exportSizeMode_->currentData().toBool())
+        return QSize(exportWidth_->value(), exportHeight_->value());
+    const auto signal = source_ ? source_->signalStatus() : gvfg_signal_status_t{};
+    return signal.connected ? QSize(signal.width, signal.height) : QSize();
+}
+
+void OsdDialog::exportBmp()
+{
+    if (exportSize().isEmpty())
+    {
+        exportStatus_->setText(tr("Video size is unknown. Select Custom to enter a size without starting capture."));
+        return;
+    }
     // Pick a path before rendering: a nested dialog event loop must not borrow
     // an SDK snapshot that another render on the GUI thread could invalidate.
     QString path = QFileDialog::getSaveFileName(this, tr("Export OSD checkerboard preview"),
-        QStringLiteral("osd_%1.bmp").arg(index + 1), tr("Bitmap (*.bmp)"));
+        QStringLiteral("osd_full_frame.bmp"), tr("Bitmap (*.bmp)"));
     if (path.isEmpty()) return;
     if (!path.endsWith(QStringLiteral(".bmp"), Qt::CaseInsensitive)) path += QStringLiteral(".bmp");
 
-    const QByteArray text = c.text->text().toLatin1();
-    const QByteArray font = c.font->currentText().toUtf8();
-    gvfg_channel_osd_config_t config{};
-    config.text = text.constData();
-    config.font_family = font.constData();
-    config.font_size_px = static_cast<uint32_t>(c.fontSize->value());
-    config.color_rgb = c.colorRgb;
+    // Read the resolution again after the save dialog's event loop.
+    const QSize size = exportSize();
+    if (size.isEmpty())
+    {
+        exportStatus_->setText(tr("Video size is unknown. Select Custom to enter a size without starting capture."));
+        return;
+    }
+    std::array<QByteArray, GVFG_OSD_SLOT_COUNT> texts, fonts;
+    std::array<gvfg_channel_osd_config_t, GVFG_OSD_SLOT_COUNT> configs{};
+    const unsigned exportMask = exportSlots_->currentData().toUInt();
+    for (size_t i = 0; i < configs.size(); ++i)
+    {
+        if (!(exportMask & (1u << i)))
+            continue;
+        const auto &c = controls_[i];
+        texts[i] = c.text->text().toLatin1();
+        fonts[i] = c.font->currentText().toUtf8();
+        auto &config = configs[i];
+        config.text = texts[i].constData();
+        config.font_family = fonts[i].constData();
+        config.font_size_px = static_cast<uint32_t>(c.fontSize->value());
+        config.color_rgb = c.colorRgb;
+        config.x = c.x->value();
+        config.y = c.y->value();
+    }
     gvfg_osd_bitmap_t bitmap{};
-    const auto result = gvfg_render_osd_bgra(&config, &bitmap);
+    const auto result = gvfg_render_osd_frame_bgra(
+        static_cast<uint32_t>(size.width()), static_cast<uint32_t>(size.height()),
+        texts[0].isEmpty() ? nullptr : &configs[0],
+        texts[1].isEmpty() ? nullptr : &configs[1], &bitmap);
     if (result != GVFG_OK)
     {
-        c.status->setText(tr("Unable to render bitmap: %1").arg(QString::fromUtf8(gvfg_strerror(result))));
+        exportStatus_->setText(tr("Unable to render bitmap: %1").arg(QString::fromUtf8(gvfg_strerror(result))));
         return;
     }
 
@@ -196,7 +268,7 @@ void OsdDialog::exportBmp(uint32_t index)
     QImage preview(glyph.size(), QImage::Format_RGB32);
     if (glyph.isNull() || preview.isNull())
     {
-        c.status->setText(tr("Unable to allocate BMP preview."));
+        exportStatus_->setText(tr("Unable to allocate BMP preview."));
         return;
     }
     {
@@ -213,21 +285,21 @@ void OsdDialog::exportBmp(uint32_t index)
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly))
     {
-        c.status->setText(tr("Unable to save BMP: %1").arg(file.errorString()));
+        exportStatus_->setText(tr("Unable to save BMP: %1").arg(file.errorString()));
         return;
     }
     if (!preview.save(&file, "BMP"))
     {
-        c.status->setText(tr("Unable to write BMP: %1").arg(file.errorString()));
+        exportStatus_->setText(tr("Unable to write BMP: %1").arg(file.errorString()));
         return;
     }
     if (!file.commit())
     {
-        c.status->setText(tr("Unable to save BMP: %1").arg(file.errorString()));
+        exportStatus_->setText(tr("Unable to save BMP: %1").arg(file.errorString()));
         return;
     }
-    c.status->setText(tr("Saved OSD %1: %2 x %3 px on a checkerboard background.\n%4")
-        .arg(index + 1).arg(bitmap.width).arg(bitmap.height).arg(path));
+    exportStatus_->setText(tr("Saved %1 x %2 px OSD preview.\n%3")
+        .arg(bitmap.width).arg(bitmap.height).arg(path));
 }
 
 void OsdDialog::clear(uint32_t index)

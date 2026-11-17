@@ -74,7 +74,7 @@ qt6_viewer.exe -register
 
 這會顯示 GVFG register 工具，供內部 read/write register 與硬體診斷使用。不要在客戶版本公開這個入口。
 
-RAW Pixel Inspector 也屬於內部分析用途，可檢查 YUY2（`Y0 U0 Y1 V0`）、Y210、NV12、
+Pixel Inspector 也屬於內部分析用途，可檢查 YUY2（`Y0 U0 Y1 V0`）、Y210、NV12、
 BGRA8、RGBA8 與 ABGR2101010／RGB10A2 raw frame。`Open File...` 可直接選擇另一個 raw；
 `Previous`／`Next` 會依檔名順序切換同一資料夾內的 raw，並重新套用檔名與 JSON sidecar metadata。
 
@@ -87,7 +87,7 @@ qt6_viewer.exe -register
 qt6_viewer.exe -all
 ```
 
-參數可以合併，例如 `qt6_viewer.exe -raw -dicom` 會同時顯示 RAW Pixel Inspector 與
+參數可以合併，例如 `qt6_viewer.exe -raw -dicom` 會同時顯示 Pixel Inspector 與
 DICOM Viewer；`-register` 只控制 GVFG register 工具，`-all` 會一次顯示上述所有工具。
 Customer 與 Internal 使用同一顆、包含診斷 exports 的 `gvfg.dll`；客戶套件的邊界是
 不提供 `gvfg_debug.h` 與診斷 UI，而不是另外編譯一顆缺少診斷 exports 的 DLL。
@@ -163,7 +163,7 @@ third_party/edid-decode/vs/x64/Release/edid-decode.exe
 
 `srcroot` 的 GVFG backend/internal tools 固定啟用，不是由 Debug 或 CMake 開關控制。
 
-- Release：仍可使用 GVFG Direct、register tool（需參數）、RAW Inspector 與錄影。
+- Release：仍可使用 GVFG Direct、register tool（需參數）、Pixel Inspector 與錄影。
 - Debug：viewer 本身增加 debug symbols；如果它連到 Standalone Debug build，Standalone 端才會同時開啟 `GVFG_INTERNAL_DIAGNOSTICS`。
 
 要調查 DMA、IRQ、held frame 或 preview stall，建議 viewer 與 Standalone 都使用 Debug。要量測 FPS 與正式效能，兩者都使用 Release。

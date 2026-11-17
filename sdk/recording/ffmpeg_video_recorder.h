@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 enum class FfmpegVideoPixelFormat
 {
@@ -65,6 +66,7 @@ struct FfmpegVideoRecordConfig
     int audio_channels = 0;
     int audio_bits_per_sample = 0;
     int audio_bitrate_kbps = 192;
+    int audio_offset_ms = 0; // Positive delays recorded audio; negative advances it.
     // Either limit can trigger a new independently playable segment at a video keyframe.
     // Zero disables the corresponding limit.
     uint64_t segment_bytes = 0;
@@ -80,12 +82,15 @@ struct FfmpegVideoFrameView
     const uint8_t *data[4] = {};
     int stride[4] = {};
     int64_t pts = 0; // in encoder time_base units
+    // Preferred input clock. -1 preserves legacy callers supplying encoder ticks.
+    int64_t timeline_pts_ns = -1;
 };
 
 // Overflow-safe conversion from the shared recording clock to encoder ticks.
 int64_t ffmpegVideoPtsFromNanoseconds(uint64_t elapsed_ns, int fps_num, int fps_den);
 
 struct AVPacket;
+struct AVFrame;
 
 class FfmpegVideoRecorder
 {
@@ -100,8 +105,14 @@ public:
     void close(); // Preserve the existing DirectShow caller and linker symbol.
     bool close(std::string *error);
     bool isOpen() const { return opened_; }
+    // Retained after close; only files created by this recording are included.
+    const std::vector<std::string> &outputFiles() const { return output_files_; }
+    uint64_t durationNs() const { return duration_ns_; }
 
 private:
+    bool initializeFilters(std::string *error);
+    bool drainFilter(bool audio, std::string *error);
+    bool encodeFrame(bool audio, AVFrame *frame, std::string *error);
     bool opened_ = false;
     FfmpegVideoRecordConfig cfg_{};
     bool checkStorage(std::string *error);
@@ -114,6 +125,10 @@ private:
     uint64_t segment_payload_bytes_ = 0;
     int64_t segment_origin_ns_ = 0;
     bool closing_ = false;
+    std::vector<std::string> output_files_;
+    int64_t first_pts_ns_ = INT64_MAX;
+    uint64_t duration_ns_ = 0;
+    int64_t last_end_ns_ = 0;
 
     struct Impl;
     Impl *impl_ = nullptr;

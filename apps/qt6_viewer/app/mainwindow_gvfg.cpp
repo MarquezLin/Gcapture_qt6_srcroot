@@ -194,8 +194,11 @@ void MainWindow::toggleGvfgRecording()
     MainWindow::postLog(QStringLiteral("[GVFG][record] segment_limit=%1 s / 2 GiB")
                             .arg(segmentSeconds));
 
+    const int audioOffsetMs = ui->spinRecordingAudioOffset->value();
+    MainWindow::postLog(QStringLiteral("[GVFG][record] audio_offset=%1 ms (positive delays audio)")
+                            .arg(audioOffsetMs));
     QString error;
-    if (!gvfg_->startRecording(fullPath, fpsNum, fpsDen, bitrateKbps, segmentSeconds, &error))
+    if (!gvfg_->startRecording(fullPath, fpsNum, fpsDen, bitrateKbps, segmentSeconds, audioOffsetMs, &error))
     {
         QMessageBox::warning(this, QStringLiteral("Record"),
                              QStringLiteral("Start GVFG recording failed: %1").arg(error));
@@ -239,8 +242,18 @@ void MainWindow::stopGvfgRecording(bool showSummary)
         return;
 
     QFileInfo fi(recordPath_);
-    const qint64 sizeBytes = fi.size();
-    if (framesWritten == 0 || !fi.exists() || sizeBytes <= 0)
+    const auto summary = gvfg_->recordingSummary();
+    qint64 sizeBytes = 0;
+    bool filesComplete = !summary.files.isEmpty();
+    for (const QString &path : summary.files)
+    {
+        const QFileInfo segment(path);
+        if (!segment.exists() || !segment.isFile() || segment.size() <= 0)
+            filesComplete = false;
+        else
+            sizeBytes += segment.size();
+    }
+    if (framesWritten == 0)
     {
         const QString info = QStringLiteral(
                                  "No frames were written.\n"
@@ -257,7 +270,12 @@ void MainWindow::stopGvfgRecording(bool showSummary)
 
     const qint64 ms = recordStartTime_.msecsTo(QDateTime::currentDateTime());
     const double seconds = ms / 1000.0;
-    const double bitrateKbps = seconds > 0.0 ? (sizeBytes * 8.0 / 1000.0) / seconds : 0.0;
+    const double mediaSeconds = summary.durationNs / 1e9;
+    const QString totalSizeText = filesComplete
+        ? QString::number(sizeBytes / (1024.0 * 1024.0), 'f', 2) : QStringLiteral("N/A");
+    const QString bitrateText = summary.finalized && filesComplete && mediaSeconds > 0.0
+        ? QString::number((sizeBytes * 8.0 / 1000.0) / mediaSeconds, 'f', 1)
+        : QStringLiteral("N/A");
     const double captureFps = seconds > 0.0 ? double(framesWritten) / seconds : runtime_.fps();
     const int srcW = signal.width > 0
                          ? signal.width
@@ -269,29 +287,25 @@ void MainWindow::stopGvfgRecording(bool showSummary)
     const QString info = QStringLiteral(
                              "Record done\n"
                              "file:%1\n"
-                             "size:%2 MB\n"
+                             "total size (all segments):%2 MB\n"
                              "Actual resolution:%3 x %4\n"
                              "Capture FPS:%5\n"
                              "record mode:%6\n"
-                             "encoder:%7\n"
-                             "frames written:%8\n"
-                             "file avg bit rate:%9 kbps")
+                             "encoder:%7")
                              .arg(recordPath_)
-                             .arg(QString::number(sizeBytes / (1024.0 * 1024.0), 'f', 2))
+                             .arg(totalSizeText)
                              .arg(srcW)
                              .arg(srcH)
                              .arg(QString::number(captureFps, 'f', 2))
                              .arg(QStringLiteral("GVFG + FFmpeg MP4"))
-                             .arg(recordEncoderName_.isEmpty() ? QStringLiteral("FFmpeg") : recordEncoderName_)
-                             .arg(QString::number(static_cast<qulonglong>(framesWritten)))
-                             .arg(QString::number(bitrateKbps, 'f', 1));
+                             .arg(recordEncoderName_.isEmpty() ? QStringLiteral("FFmpeg") : recordEncoderName_);
     QMessageBox::information(this, QStringLiteral("Record"), info);
 
     if (ui->statusbar)
     {
-        ui->statusbar->showMessage(QStringLiteral("Record done: GVFG + FFmpeg MP4 | file:%1 | avg %2 kbps")
+        ui->statusbar->showMessage(QStringLiteral("Record done: GVFG + FFmpeg MP4 | first file:%1 | session avg %2 kbps")
                                        .arg(fi.fileName())
-                                       .arg(QString::number(bitrateKbps, 'f', 1)));
+                                       .arg(bitrateText));
     }
 }
 

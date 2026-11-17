@@ -17,6 +17,8 @@
 #include <QMessageBox>
 #include <QSignalBlocker>
 #include <QUrl>
+#include <QSettings>
+#include <QSpinBox>
 void MainWindow::resetRuntimeTracking()
 {
     runtime_.reset();
@@ -220,6 +222,14 @@ void MainWindow::onRecord()
 
 void MainWindow::setupBackendControls()
 {
+    QSettings recordingSettings(QStringLiteral("GIGABYTE"), QStringLiteral("GIGA_Utility"));
+    ui->spinRecordingAudioOffset->setValue(recordingSettings.value(
+        QStringLiteral("recording/gvfgAudioOffsetMs"), 0).toInt());
+    connect(ui->spinRecordingAudioOffset, qOverload<int>(&QSpinBox::valueChanged), this,
+            [](int value) {
+                QSettings settings(QStringLiteral("GIGABYTE"), QStringLiteral("GIGA_Utility"));
+                settings.setValue(QStringLiteral("recording/gvfgAudioOffsetMs"), value);
+            });
     if (ui->comboRecordingSegment && ui->comboRecordingSegment->count() == 0)
     {
         ui->comboRecordingSegment->addItem(QStringLiteral("5 minutes"), 5 * 60);
@@ -241,6 +251,8 @@ void MainWindow::setupBackendControls()
     ui->comboBackend->setCurrentIndex(defaultIndex >= 0 ? defaultIndex : 0);
 
     const bool gvfgSelected = selectedBackend() == CaptureBackend::Gvfg;
+    ui->labelRecordingAudioOffset->setVisible(gvfgSelected);
+    ui->spinRecordingAudioOffset->setVisible(gvfgSelected);
     if (ui->checkZeroCopy)
         ui->checkZeroCopy->setVisible(gvfgSelected);
     if (ui->checkGvfgAvSync)
@@ -269,6 +281,8 @@ void MainWindow::setRecordingControlsEnabled(bool enabled)
 {
     if (ui && ui->comboRecordingSegment)
         ui->comboRecordingSegment->setEnabled(enabled);
+    if (ui && ui->spinRecordingAudioOffset)
+        ui->spinRecordingAudioOffset->setEnabled(enabled);
 }
 
 CaptureBackend MainWindow::selectedBackend() const

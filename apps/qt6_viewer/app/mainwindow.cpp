@@ -849,9 +849,9 @@ void MainWindow::onOpenRawInspect()
 
     const QString path = QFileDialog::getOpenFileName(
         this,
-        tr("Open RAW Frame"),
+        tr("Open RAW or TIFF"),
         QString(),
-        tr("RAW Frame Files (*.raw);;All Files (*.*)"));
+        tr("RAW and TIFF Files (*.raw *.tif *.tiff);;All Files (*.*)"));
 
     if (wasTimerActive && runtimeStatusTimer_)
         runtimeStatusTimer_->start();
@@ -863,11 +863,12 @@ void MainWindow::onOpenRawInspect()
 
     if (!rawInspectorDlg_)
         rawInspectorDlg_ = new RawInspectorDialog(this);
-    rawInspectorDlg_->openFile(path);
+    const bool loaded = rawInspectorDlg_->openFile(path);
     rawInspectorDlg_->show();
     rawInspectorDlg_->raise();
     rawInspectorDlg_->activateWindow();
-    MainWindow::postLog(QStringLiteral("[RAW Inspector] opened %1").arg(path));
+    if (loaded)
+        MainWindow::postLog(QStringLiteral("[Pixel Inspector] opened %1").arg(path));
 }
 
 void MainWindow::onOpenDicomViewer()
@@ -913,7 +914,7 @@ void MainWindow::setInspectorTools()
 
     if (ui->actionOpenRawInspector)
     {
-        ui->actionOpenRawInspector->setText(tr("Open RAW Pixel Inspector..."));
+        ui->actionOpenRawInspector->setText(tr("Open Pixel Inspector..."));
         ui->actionOpenRawInspector->setVisible(rawEnabled);
         ui->actionOpenRawInspector->setEnabled(rawEnabled);
     }

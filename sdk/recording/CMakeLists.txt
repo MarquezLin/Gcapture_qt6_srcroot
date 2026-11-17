@@ -29,12 +29,14 @@ find_library(FFMPEG_AVCODEC_LIB avcodec PATHS "${FFMPEG_ROOT}/lib" NO_DEFAULT_PA
 find_library(FFMPEG_AVUTIL_LIB avutil PATHS "${FFMPEG_ROOT}/lib" NO_DEFAULT_PATH)
 find_library(FFMPEG_SWSCALE_LIB swscale PATHS "${FFMPEG_ROOT}/lib" NO_DEFAULT_PATH)
 find_library(FFMPEG_SWRESAMPLE_LIB swresample PATHS "${FFMPEG_ROOT}/lib" NO_DEFAULT_PATH)
+find_library(FFMPEG_AVFILTER_LIB avfilter PATHS "${FFMPEG_ROOT}/lib" NO_DEFAULT_PATH)
 
 if (NOT EXISTS "${FFMPEG_INCLUDE_DIR}/libavformat/avformat.h" OR
     NOT EXISTS "${FFMPEG_INCLUDE_DIR}/libswscale/swscale.h" OR
     NOT EXISTS "${FFMPEG_INCLUDE_DIR}/libswresample/swresample.h" OR
     NOT FFMPEG_AVFORMAT_LIB OR NOT FFMPEG_AVCODEC_LIB OR NOT FFMPEG_AVUTIL_LIB OR
-    NOT FFMPEG_SWSCALE_LIB OR NOT FFMPEG_SWRESAMPLE_LIB)
+    NOT EXISTS "${FFMPEG_INCLUDE_DIR}/libavfilter/buffersrc.h" OR
+    NOT FFMPEG_AVFILTER_LIB OR NOT FFMPEG_SWSCALE_LIB OR NOT FFMPEG_SWRESAMPLE_LIB)
     message(FATAL_ERROR
         "capture_ffmpeg_recorder: Required FFmpeg headers/libs were not found under FFMPEG_ROOT: ${FFMPEG_ROOT}")
 endif()
@@ -47,6 +49,7 @@ target_link_libraries(capture_ffmpeg_recorder PUBLIC
     ${FFMPEG_AVUTIL_LIB}
     ${FFMPEG_SWSCALE_LIB}
     ${FFMPEG_SWRESAMPLE_LIB}
+    ${FFMPEG_AVFILTER_LIB}
 )
 
 if (NOT EXISTS "${FFMPEG_ROOT}/bin/ffmpeg.exe")
@@ -68,6 +71,16 @@ endif()
 if (CAPTURE_FFMPEG_VERSION_TEXT MATCHES "--enable-gpl|--enable-nonfree")
     message(FATAL_ERROR
         "capture_ffmpeg_recorder: FFmpeg at ${FFMPEG_ROOT} uses GPL/nonfree options; an LGPL shared build is required.")
+endif()
+if (NOT CAPTURE_FFMPEG_VERSION_TEXT MATCHES "--enable-shared" OR
+    CAPTURE_FFMPEG_VERSION_TEXT MATCHES "--disable-shared")
+    message(FATAL_ERROR "capture_ffmpeg_recorder: Release requires a shared FFmpeg build.")
+endif()
+if (WIN32)
+    file(GLOB CAPTURE_FFMPEG_AVFILTER_DLL "${FFMPEG_ROOT}/bin/avfilter-*.dll")
+    if (NOT CAPTURE_FFMPEG_AVFILTER_DLL)
+        message(FATAL_ERROR "capture_ffmpeg_recorder: avfilter runtime DLL is required.")
+    endif()
 endif()
 
 message(STATUS "capture_ffmpeg_recorder: FFmpeg enabled: ${FFMPEG_ROOT}")

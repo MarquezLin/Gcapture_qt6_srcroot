@@ -51,6 +51,10 @@ if not exist "%FFMPEG_BIN%\ffmpeg.exe" (
     echo [package] ERROR: FFmpeg executable not found: "%FFMPEG_BIN%\ffmpeg.exe"
     goto fail
 )
+if not exist "%PROJECT_DIR%\third_party\ffmpeg\LICENSE.txt" (
+    echo [package] ERROR: FFmpeg license text is missing.
+    goto fail
+)
 if not exist "%EDID_EXE%" (
     echo [package] ERROR: edid-decode.exe not found: "%EDID_EXE%"
     goto fail
@@ -58,7 +62,7 @@ if not exist "%EDID_EXE%" (
 
 echo [package] Check FFmpeg release license flags...
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-    "$v = & '%FFMPEG_BIN%\ffmpeg.exe' -version 2>$null; $cfg = ($v | Select-String '^configuration:').Line; if ($cfg -match '--enable-gpl|--enable-nonfree') { Write-Host '[package] ERROR: FFmpeg build uses GPL/nonfree options.'; exit 2 }"
+    "$v = & '%FFMPEG_BIN%\ffmpeg.exe' -version 2>$null; $cfg = ($v | Select-String '^configuration:').Line; if ($LASTEXITCODE -ne 0 -or -not $cfg -or $cfg -notmatch '--enable-shared' -or $cfg -match '--enable-gpl|--enable-nonfree|--disable-shared') { Write-Host '[package] ERROR: FFmpeg build uses GPL/nonfree options.'; exit 2 }"
 if errorlevel 1 goto fail
 
 if not exist "%OUTPUT_DIR%" mkdir "%OUTPUT_DIR%" || goto fail
@@ -70,6 +74,15 @@ for %%F in (qt6_viewer.exe gcapture.dll gdisplay.dll gvfg.dll gvfg_playback.dll)
     copy /Y "%SOURCE_BIN%\%%F" "%STAGE_DIR%\" >nul || goto fail
 )
 copy /Y "%FFMPEG_BIN%\*.dll" "%STAGE_DIR%\" >nul || goto fail
+if not exist "%STAGE_DIR%\avfilter-*.dll" (
+    echo [package] ERROR: FFmpeg avfilter runtime is missing.
+    goto fail
+)
+mkdir "%STAGE_DIR%\licenses\ffmpeg" || goto fail
+copy /Y "%PROJECT_DIR%\third_party\ffmpeg\LICENSE.txt" "%STAGE_DIR%\licenses\ffmpeg\LICENSE.txt" >nul || goto fail
+copy /Y "%PROJECT_DIR%\docs\FFMPEG_RELEASE.md" "%STAGE_DIR%\licenses\ffmpeg\RELEASE_REQUIREMENTS.md" >nul || goto fail
+"%FFMPEG_BIN%\ffmpeg.exe" -version > "%STAGE_DIR%\licenses\ffmpeg\BUILD_INFO.txt" 2>&1
+if errorlevel 1 goto fail
 copy /Y "%EDID_EXE%" "%STAGE_DIR%\" >nul || goto fail
 
 echo [package] Deploy Qt runtime...

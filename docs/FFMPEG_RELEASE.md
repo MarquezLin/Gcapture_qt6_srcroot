@@ -24,3 +24,36 @@ Before shipping:
 
 `pack_qt6_viewer.bat` also checks the local FFmpeg build and stops packaging when
 GPL or nonfree flags are detected.
+
+## Recording filter graph and commercial distribution
+
+The recorder uses libavfilter buffer/abuffer, fps, aresample, aformat and
+buffer sinks. These do not require enabling GPL or nonfree components.
+Both GVFG and DirectShow share this recorder. Runtime checks reject non-LGPL
+avcodec, avformat, avfilter and swscale libraries. The executable configure
+check and DLL license check are safeguards, not a full dependency license audit.
+
+The bundled build inspected on 2026-11-04 identifies as
+N-125019-g6698195dc4-20260614, has --enable-version3 --enable-shared
+--disable-static, and its LICENSE.txt is LGPL v3. Do not describe this specific
+build as LGPL 2.1. Recheck the actual shipped DLLs whenever the build changes.
+
+Commercial/closed-source distribution is possible under the applicable LGPL
+conditions. Before selling/distributing a package:
+
+- Include the actual LGPL license and required copyright/third-party notices.
+- Provide the exact corresponding FFmpeg source, modifications, configuration
+  and build materials in a manner satisfying the applicable LGPL/GPL terms.
+  A generic ffmpeg.org link or git revision alone is not a source distribution.
+- Preserve the user's ability to replace the dynamically linked LGPL libraries;
+  ensure the EULA permits the required reverse engineering for debugging
+  modifications. Check installation-information obligations if applicable.
+- Audit enabled external libraries separately. H.264, HEVC and AAC patent/license
+  obligations are separate from the FFmpeg software copyright license.
+
+pack_qt6_viewer.bat includes LICENSE.txt, this guide and ffmpeg -version output.
+It does not obtain corresponding source or verify patent grants, EULA compliance,
+all third-party notices, or an entire product's legal compliance. Source and
+release-document completion remain shipment requirements.
+
+References: https://ffmpeg.org/legal.html and https://ffmpeg.org/doxygen/trunk/md_LICENSE.html

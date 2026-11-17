@@ -21,7 +21,7 @@ bool recordingFrameHasRows(const gvfg_frame_t &frame, int minRowBytes)
 } // namespace
 
 bool GvfgSource::startRecording(const QString &path, int fpsNum, int fpsDen, int bitrateKbps,
-                                uint32_t segmentDurationSeconds, QString *error)
+                                uint32_t segmentDurationSeconds, int audioOffsetMs, QString *error)
 {
 #ifndef QT6_VIEWER_ENABLE_GVFG_RECORDING
     Q_UNUSED(path);
@@ -29,6 +29,7 @@ bool GvfgSource::startRecording(const QString &path, int fpsNum, int fpsDen, int
     Q_UNUSED(fpsDen);
     Q_UNUSED(bitrateKbps);
     Q_UNUSED(segmentDurationSeconds);
+    Q_UNUSED(audioOffsetMs);
     if (error)
         *error = QStringLiteral("GVFG recording is not enabled in this build because FFmpeg headers/libs were not found.");
     return false;
@@ -137,14 +138,15 @@ bool GvfgSource::startRecording(const QString &path, int fpsNum, int fpsDen, int
         recordingConfig_.fpsDen = fpsDen > 0 ? fpsDen : 1;
         recordingConfig_.bitrateKbps = bitrateKbps > 0 ? bitrateKbps : 8000;
         recordingConfig_.segmentDurationSeconds = segmentDurationSeconds;
+        recordingConfig_.audioOffsetMs = audioOffsetMs;
         recording_ = false;
         recordingOpenPending_ = true;
         recordingStopRequested_ = false;
         recordingStartError_.clear();
+        recordingSummary_ = {};
         recordingFrames_ = 0;
         recordingDroppedFrames_ = 0;
         recordingTimelineOriginNs_ = latestVideoTimestampNs_.load(std::memory_order_acquire);
-        recordingLastVideoPts_ = -1;
         recordingWidth_ = width;
         recordingHeight_ = height;
         recordingPixelFormat_ = pixelFormat;
@@ -239,6 +241,12 @@ uint64_t GvfgSource::recordingDroppedFrames() const
     return recordingDroppedFrames_;
 }
 
+GvfgSource::RecordingSummary GvfgSource::recordingSummary() const
+{
+    std::lock_guard<std::mutex> lock(recordingMutex_);
+    return recordingSummary_;
+}
+
 void GvfgSource::writeRecordingFrame(const gvfg_frame_t &frame)
 {
 #ifdef QT6_VIEWER_ENABLE_GVFG_RECORDING
@@ -300,18 +308,8 @@ void GvfgSource::writeRecordingFrame(const gvfg_frame_t &frame)
             const uint64_t elapsedNs = frame.timestamp_ns > recordingTimelineOriginNs_
                                            ? frame.timestamp_ns - recordingTimelineOriginNs_
                                            : 0;
-            int64_t timestampPts = ffmpegVideoPtsFromNanoseconds(
-                elapsedNs, recordingConfig_.fpsNum, recordingConfig_.fpsDen);
-            if (timestampPts <= recordingLastVideoPts_)
-            {
-                // Two deliveries can map to one encoder tick. Inventing a new
-                // tick for every duplicate would make video run ahead of audio.
-                freeRecordingSlots_.push_back(slotIndex);
-                ++recordingDroppedFrames_;
-                return;
-            }
-            slot->pts = timestampPts;
-            recordingLastVideoPts_ = timestampPts;
+            // Preserve delivery-time precision. FFmpeg fps owns output tick selection.
+            slot->pts = static_cast<int64_t>(elapsedNs);
             recordingCopyInProgress_ = true;
         }
     }
@@ -372,6 +370,7 @@ void GvfgSource::recordingLoop()
     cfg.input_format = FfmpegVideoPixelFormat::Nv12;
     cfg.force_h264 = true;
     cfg.audio_enabled = audioEnabled_;
+    cfg.audio_offset_ms = config.audioOffsetMs;
     cfg.audio_sample_rate = static_cast<int>(audioFormat_.sample_rate);
     cfg.audio_channels = static_cast<int>(audioFormat_.channels);
     cfg.audio_bits_per_sample = static_cast<int>(audioFormat_.bits_per_sample);
@@ -515,7 +514,7 @@ void GvfgSource::recordingLoop()
                        static_cast<size_t>(queued.width) * static_cast<size_t>(queued.height);
         view.stride[0] = queued.width;
         view.stride[1] = queued.width;
-        view.pts = queued.pts;
+        view.timeline_pts_ns = queued.pts;
         if (!recorder.writeFrame(view, &error))
         {
             {
@@ -534,7 +533,16 @@ void GvfgSource::recordingLoop()
             ++recordingFrames_;
         }
     }
-    if (!recorder.close(&error))
+    const bool finalized = recorder.close(&error);
+    {
+        std::lock_guard<std::mutex> lock(recordingMutex_);
+        recordingSummary_.files.clear();
+        for (const auto &path : recorder.outputFiles())
+            recordingSummary_.files.push_back(QString::fromUtf8(path.c_str()));
+        recordingSummary_.durationNs = recorder.durationNs();
+        recordingSummary_.finalized = finalized;
+    }
+    if (!finalized)
         emit errorOccurred(QStringLiteral("GVFG recording finalization failed: %1").arg(QString::fromStdString(error)));
 #endif
 }

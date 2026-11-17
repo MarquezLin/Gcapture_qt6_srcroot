@@ -9,17 +9,19 @@
 #include <deque>
 #include <future>
 #include <limits>
+#include <climits>
 
 #ifdef CAPTURE_ENABLE_FFMPEG
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
-#include <libavutil/audio_fifo.h>
+#include <libavfilter/avfilter.h>
+#include <libavfilter/buffersrc.h>
+#include <libavfilter/buffersink.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
-#include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 }
 #endif
@@ -38,6 +40,34 @@ static void setErr(std::string *out, const std::string &msg)
 {
     if (out)
         *out = msg;
+}
+
+static bool buildFilterGraph(AVFilterGraph *&graph, AVFilterContext *&source,
+                             AVFilterContext *&sink, bool audio,
+                             const std::string &args, const std::string &filters,
+                             std::string *error)
+{
+    graph = avfilter_graph_alloc();
+    if (!graph) { setErr(error, "Filter graph allocation failed"); return false; }
+    graph->nb_threads = 1;
+    const AVFilter *src = avfilter_get_by_name(audio ? "abuffer" : "buffer");
+    const AVFilter *dst = avfilter_get_by_name(audio ? "abuffersink" : "buffersink");
+    if (!src || !dst) { setErr(error, "Required FFmpeg buffer filters are unavailable"); return false; }
+    int ret = avfilter_graph_create_filter(&source, src, "source", args.c_str(), nullptr, graph);
+    if (ret >= 0) ret = avfilter_graph_create_filter(&sink, dst, "sink", nullptr, nullptr, graph);
+    AVFilterInOut *inputs = avfilter_inout_alloc(), *outputs = avfilter_inout_alloc();
+    if (ret >= 0 && (!inputs || !outputs)) ret = AVERROR(ENOMEM);
+    if (ret >= 0)
+    {
+        inputs->name = av_strdup("out"); inputs->filter_ctx = sink; inputs->pad_idx = 0;
+        outputs->name = av_strdup("in"); outputs->filter_ctx = source; outputs->pad_idx = 0;
+        if (!inputs->name || !outputs->name) ret = AVERROR(ENOMEM);
+        else ret = avfilter_graph_parse_ptr(graph, filters.c_str(), &inputs, &outputs, nullptr);
+    }
+    avfilter_inout_free(&inputs); avfilter_inout_free(&outputs);
+    if (ret >= 0) ret = avfilter_graph_config(graph, nullptr);
+    if (ret < 0) { setErr(error, "Filter graph initialization failed: " + ffErr(ret)); return false; }
+    return true;
 }
 
 // This context belongs exclusively to the finalizer after a segment switch.
@@ -226,10 +256,11 @@ struct FfmpegVideoRecorder::Impl
     AVCodecContext *audioCodec = nullptr;
     AVStream *audioStream = nullptr;
     AVPacket *audioPkt = nullptr;
-    SwrContext *swr = nullptr;
-    AVAudioFifo *audioFifo = nullptr;
-    int64_t audioPts = 0;
-    bool audioTimelineInitialized = false;
+    AVFilterGraph *videoGraph = nullptr, *audioGraph = nullptr;
+    AVFilterContext *videoSource = nullptr, *videoSink = nullptr;
+    AVFilterContext *audioSource = nullptr, *audioSink = nullptr;
+    int64_t nextAudioInputPts = 0;
+    int64_t videoEndNs = AV_NOPTS_VALUE;
     std::chrono::steady_clock::time_point storageCheck{};
     bool headerWritten = false;
     // Stable codec time bases; container time bases change at each rollover.
@@ -294,7 +325,21 @@ bool FfmpegVideoRecorder::open(const FfmpegVideoRecordConfig &cfg, std::string *
         return false;
     }
 
+    output_files_.clear();
+    first_pts_ns_ = INT64_MAX;
+    duration_ns_ = 0;
+    last_end_ns_ = 0;
     cfg_ = cfg;
+    // Check the loaded libraries too: ffmpeg.exe's configure line alone does
+    // not prove that a deployed avfilter/avcodec DLL is from the same build.
+    for (const char *license : {avcodec_license(), avformat_license(), avfilter_license(), swscale_license()})
+    {
+        if (!license || !std::strstr(license, "LGPL"))
+        {
+            setErr(error, "Release recording requires LGPL FFmpeg libraries (including avfilter)");
+            return false;
+        }
+    }
     segment_index_ = 1;
     segment_payload_bytes_ = 0;
     segment_origin_ns_ = 0;
@@ -442,31 +487,17 @@ bool FfmpegVideoRecorder::open(const FfmpegVideoRecordConfig &cfg, std::string *
         }
         impl_->audioStream->time_base = impl_->audioCodec->time_base;
 
-        AVChannelLayout inputLayout{};
-        av_channel_layout_default(&inputLayout, cfg.audio_channels);
-        ret = swr_alloc_set_opts2(&impl_->swr,
-                                  &impl_->audioCodec->ch_layout, impl_->audioCodec->sample_fmt,
-                                  impl_->audioCodec->sample_rate,
-                                  &inputLayout, inputFormat, cfg.audio_sample_rate,
-                                  0, nullptr);
-        av_channel_layout_uninit(&inputLayout);
-        if (ret < 0 || !impl_->swr || (ret = swr_init(impl_->swr)) < 0)
-        {
-            setErr(error, "PCM to AAC resampler initialization failed: " + ffErr(ret));
-            close();
-            return false;
-        }
-        impl_->audioFifo = av_audio_fifo_alloc(impl_->audioCodec->sample_fmt,
-                                               cfg.audio_channels,
-                                               std::max(impl_->audioCodec->frame_size, 1024) * 4);
+
         impl_->audioPkt = av_packet_alloc();
-        if (!impl_->audioFifo || !impl_->audioPkt)
+        if (!impl_->audioPkt)
         {
             setErr(error, "failed to allocate AAC audio buffers");
             close();
             return false;
         }
     }
+
+    if (!initializeFilters(error)) { close(); return false; }
 
     if (!(impl_->fmt->oformat->flags & AVFMT_NOFILE))
     {
@@ -496,8 +527,109 @@ bool FfmpegVideoRecorder::open(const FfmpegVideoRecordConfig &cfg, std::string *
     }
 
     impl_->headerWritten = true;
+    output_files_.push_back(cfg.path);
     opened_ = true;
     return true;
+#endif
+}
+
+bool FfmpegVideoRecorder::initializeFilters(std::string *error)
+{
+#ifdef CAPTURE_ENABLE_FFMPEG
+    const std::string fps = std::to_string(cfg_.fps_num) + "/" + std::to_string(cfg_.fps_den);
+    const std::string videoArgs = "video_size=" + std::to_string(cfg_.width) + "x" +
+        std::to_string(cfg_.height) + ":pix_fmt=" + std::to_string(impl_->codec->pix_fmt) +
+        ":time_base=1/1000000000:pixel_aspect=1/1:frame_rate=" + fps;
+    // Keep the shared recording origin. Never reset each stream with STARTPTS.
+    if (!buildFilterGraph(impl_->videoGraph, impl_->videoSource, impl_->videoSink, false,
+        videoArgs, "fps=fps=" + fps + ":round=near:eof_action=pass", error)) return false;
+    if (!cfg_.audio_enabled) return true;
+    char layout[128]{};
+    av_channel_layout_describe(&impl_->audioCodec->ch_layout, layout, sizeof(layout));
+    const std::string rate = std::to_string(cfg_.audio_sample_rate);
+    const std::string audioArgs = "time_base=1/" + rate + ":sample_rate=" + rate +
+        ":sample_fmt=" + av_get_sample_fmt_name(pcmSampleFormat(cfg_.audio_bits_per_sample)) +
+        ":channel_layout=" + layout;
+    // FFmpeg owns soft drift correction and hard gap/overlap correction.
+    // Preserve the original first PTS unless advancing audio requires trimming at zero.
+    const int64_t offsetSamples = av_rescale_q(cfg_.audio_offset_ms,
+        AVRational{1, 1000}, AVRational{1, cfg_.audio_sample_rate});
+    // Apply the signed offset inside FFmpeg, preserving the input API's -1 sentinel.
+    // Negative offsets trim samples before recording time zero through aresample.
+    const std::string shift = cfg_.audio_offset_ms ?
+        "asetpts=PTS+(" + std::to_string(offsetSamples) + ")," : "";
+    const std::string trim = cfg_.audio_offset_ms < 0 ? ":first_pts=0" : "";
+    const std::string filters = shift + "aresample=" + rate + ":async=" +
+        std::to_string((std::max)(1, cfg_.audio_sample_rate / 200)) +
+        ":min_comp=0.005:min_hard_comp=0.250:comp_duration=1" + trim + ",aformat=sample_fmts=" +
+        av_get_sample_fmt_name(impl_->audioCodec->sample_fmt) + ":sample_rates=" + rate +
+        ":channel_layouts=" + layout;
+    if (!buildFilterGraph(impl_->audioGraph, impl_->audioSource, impl_->audioSink, true,
+                          audioArgs, filters, error)) return false;
+    // Let buffersink assemble codec-sized audio frames and pad the last one at EOF.
+    av_buffersink_set_frame_size(impl_->audioSink,
+        impl_->audioCodec->frame_size > 0 ? impl_->audioCodec->frame_size : 1024);
+    return true;
+#else
+    (void)error; return false;
+#endif
+}
+
+bool FfmpegVideoRecorder::drainFilter(bool audio, std::string *error)
+{
+#ifdef CAPTURE_ENABLE_FFMPEG
+    AVFilterContext *sink = audio ? impl_->audioSink : impl_->videoSink;
+    AVCodecContext *codec = audio ? impl_->audioCodec : impl_->codec;
+    AVFrame *frame = av_frame_alloc();
+    if (!frame) { setErr(error, "Filtered frame allocation failed"); return false; }
+    int ret = 0;
+    bool ok = true;
+    while ((ret = av_buffersink_get_frame(sink, frame)) >= 0)
+    {
+        frame->pts = av_rescale_q(frame->pts, av_buffersink_get_time_base(sink), codec->time_base);
+        // Input duration used the source time base; do not pass it unchanged to an encoder.
+        if (!audio) frame->duration = 1;
+        ok = encodeFrame(audio, frame, error);
+        av_frame_unref(frame);
+        if (!ok) break;
+    }
+    av_frame_free(&frame);
+    if (ok && ret != AVERROR(EAGAIN) && ret != AVERROR_EOF)
+    {
+        setErr(error, "Filter output failed: " + ffErr(ret)); return false;
+    }
+    return ok;
+#else
+    (void)audio; (void)error; return false;
+#endif
+}
+
+bool FfmpegVideoRecorder::encodeFrame(bool audio, AVFrame *frame, std::string *error)
+{
+#ifdef CAPTURE_ENABLE_FFMPEG
+    AVCodecContext *codec = audio ? impl_->audioCodec : impl_->codec;
+    AVPacket *packet = audio ? impl_->audioPkt : impl_->pkt;
+    int ret = avcodec_send_frame(codec, frame);
+    if (ret < 0) { setErr(error, "Encoder input failed: " + ffErr(ret)); return false; }
+    while ((ret = avcodec_receive_packet(codec, packet)) >= 0)
+    {
+        // writePacket may roll over the container; obtain its current stream
+        // for every packet rather than retaining an old finalizer-owned stream.
+        AVStream *stream = audio ? impl_->audioStream : impl_->stream;
+        if (!audio && packet->duration <= 0) packet->duration = 1;
+        av_packet_rescale_ts(packet, codec->time_base, stream->time_base);
+        packet->stream_index = stream->index;
+        const bool ok = writePacket(audio, error);
+        av_packet_unref(packet);
+        if (!ok) return false;
+    }
+    if (ret != AVERROR(EAGAIN) && ret != AVERROR_EOF)
+    {
+        setErr(error, "Encoder output failed: " + ffErr(ret)); return false;
+    }
+    return true;
+#else
+    (void)audio; (void)frame; (void)error; return false;
 #endif
 }
 
@@ -512,152 +644,43 @@ bool FfmpegVideoRecorder::writeAudio(const uint8_t *data, size_t bytes,
         *error = "FFmpeg support is not enabled";
     return false;
 #else
-    if (!opened_ || !cfg_.audio_enabled || !impl_->audioCodec || !impl_->audioFifo || !impl_->swr)
+    if (!opened_ || !cfg_.audio_enabled || !impl_->audioSource)
     {
-        setErr(error, "FFmpeg audio recorder is not open");
-        return false;
+        setErr(error, "FFmpeg audio recorder is not open"); return false;
     }
-    const int bytesPerSample = cfg_.audio_bits_per_sample / 8;
-    const int blockAlign = bytesPerSample * cfg_.audio_channels;
-    if (!data || blockAlign <= 0 || bytes == 0 || (bytes % static_cast<size_t>(blockAlign)) != 0)
+    const int align = cfg_.audio_bits_per_sample / 8 * cfg_.audio_channels;
+    if (!data || align <= 0 || !bytes || bytes % align || bytes / align > INT_MAX)
     {
-        setErr(error, "invalid PCM packet for FFmpeg audio recorder");
-        return false;
+        setErr(error, "invalid PCM packet for FFmpeg audio recorder"); return false;
     }
-
-    int inputSamples = static_cast<int>(bytes / static_cast<size_t>(blockAlign));
-    if (timelinePtsNs >= 0)
+    AVFrame *frame = av_frame_alloc();
+    if (!frame) { setErr(error, "PCM frame allocation failed"); return false; }
+    frame->format = pcmSampleFormat(cfg_.audio_bits_per_sample);
+    frame->sample_rate = cfg_.audio_sample_rate;
+    frame->nb_samples = static_cast<int>(bytes / align);
+    av_channel_layout_default(&frame->ch_layout, cfg_.audio_channels);
+    frame->pts = timelinePtsNs >= 0 ? av_rescale_q(timelinePtsNs,
+        AVRational{1, 1'000'000'000}, AVRational{1, cfg_.audio_sample_rate}) : impl_->nextAudioInputPts;
+    // Bound malformed input before aresample could synthesize hours of silence.
+    if (impl_->nextAudioInputPts && timelinePtsNs >= 0 &&
+        frame->pts - impl_->nextAudioInputPts > static_cast<int64_t>(cfg_.audio_sample_rate) * 10)
     {
-        const int sampleRate = impl_->audioCodec->sample_rate;
-        const int64_t desiredPts = av_rescale_q(
-            timelinePtsNs, AVRational{1, 1'000'000'000}, AVRational{1, sampleRate});
-        if (!impl_->audioTimelineInitialized)
-        {
-            impl_->audioPts = desiredPts;
-            impl_->audioTimelineInitialized = true;
-        }
-        else
-        {
-            const int64_t queuedSamples = av_audio_fifo_size(impl_->audioFifo);
-            const int64_t resamplerDelay = swr_get_delay(impl_->swr, sampleRate);
-            const int64_t predictedPts = impl_->audioPts + queuedSamples + resamplerDelay;
-            const int64_t driftSamples = desiredPts - predictedPts;
-            const int64_t correctionLimit = std::max<int64_t>(1, sampleRate / 200); // 5 ms
-            const int64_t discontinuityLimit = sampleRate / 4; // 250 ms
-            if (driftSamples > discontinuityLimit)
-            {
-                // Preserve missing time (e.g. dropped PCM packets) as silence,
-                // rather than compressing the remainder of the audio timeline.
-                if (driftSamples > static_cast<int64_t>(sampleRate) * 10 ||
-                    swr_set_compensation(impl_->swr, 0, 0) < 0 ||
-                    swr_inject_silence(impl_->swr, static_cast<int>(driftSamples)) < 0)
-                {
-                    setErr(error, "Audio timestamp gap exceeds the recording recovery limit");
-                    return false;
-                }
-            }
-            else if (driftSamples < -discontinuityLimit)
-            {
-                // Discard overlapping input, keeping already queued PCM and
-                // its original PTS. Never relabel old samples as new content.
-                if (swr_set_compensation(impl_->swr, 0, 0) < 0)
-                {
-                    setErr(error, "Cannot reset audio timestamp compensation");
-                    return false;
-                }
-                const int skipped = static_cast<int>((std::min<int64_t>)(inputSamples, -driftSamples));
-                data += static_cast<size_t>(skipped) * blockAlign;
-                inputSamples -= skipped;
-                if (!inputSamples) return true;
-            }
-            else if (driftSamples > correctionLimit || driftSamples < -correctionLimit)
-            {
-                const int correction = static_cast<int>(
-                    std::clamp<int64_t>(driftSamples, -correctionLimit, correctionLimit));
-                if (swr_set_compensation(impl_->swr, correction, sampleRate) < 0)
-                {
-                    setErr(error, "failed to apply audio timestamp drift compensation");
-                    return false;
-                }
-            }
-        }
-    }
-    const int outputCapacity = swr_get_out_samples(impl_->swr, inputSamples);
-    uint8_t **converted = nullptr;
-    int convertedLinesize = 0;
-    int ret = av_samples_alloc_array_and_samples(&converted, &convertedLinesize,
-                                                 cfg_.audio_channels, outputCapacity,
-                                                 impl_->audioCodec->sample_fmt, 0);
-    if (ret < 0)
-    {
-        setErr(error, "AAC conversion buffer allocation failed: " + ffErr(ret));
-        return false;
-    }
-    const uint8_t *input[] = {data};
-    const int convertedSamples = swr_convert(impl_->swr, converted, outputCapacity,
-                                             input, inputSamples);
-    if (convertedSamples < 0 ||
-        av_audio_fifo_realloc(impl_->audioFifo,
-                              av_audio_fifo_size(impl_->audioFifo) + std::max(0, convertedSamples)) < 0 ||
-        (convertedSamples > 0 &&
-         av_audio_fifo_write(impl_->audioFifo, reinterpret_cast<void **>(converted), convertedSamples) != convertedSamples))
-    {
-        setErr(error, "PCM to AAC conversion failed");
-        av_freep(&converted[0]);
-        av_freep(&converted);
-        return false;
-    }
-    av_freep(&converted[0]);
-    av_freep(&converted);
-
-    const int frameSamples = impl_->audioCodec->frame_size > 0 ? impl_->audioCodec->frame_size : 1024;
-    while (av_audio_fifo_size(impl_->audioFifo) >= frameSamples)
-    {
-        AVFrame *frame = av_frame_alloc();
-        if (!frame)
-        {
-            setErr(error, "AAC frame allocation failed");
-            return false;
-        }
-        frame->nb_samples = frameSamples;
-        frame->format = impl_->audioCodec->sample_fmt;
-        frame->sample_rate = impl_->audioCodec->sample_rate;
-        av_channel_layout_copy(&frame->ch_layout, &impl_->audioCodec->ch_layout);
-        frame->pts = impl_->audioPts;
-        impl_->audioPts += frameSamples;
-        ret = av_frame_get_buffer(frame, 0);
-        if (ret >= 0)
-            ret = av_audio_fifo_read(impl_->audioFifo,
-                                     reinterpret_cast<void **>(frame->extended_data), frameSamples);
-        if (ret >= 0)
-            ret = avcodec_send_frame(impl_->audioCodec, frame);
         av_frame_free(&frame);
-        if (ret < 0)
-        {
-            setErr(error, "AAC frame submission failed: " + ffErr(ret));
-            return false;
-        }
-        while ((ret = avcodec_receive_packet(impl_->audioCodec, impl_->audioPkt)) >= 0)
-        {
-            av_packet_rescale_ts(impl_->audioPkt, impl_->audioCodec->time_base,
-                                 impl_->audioStream->time_base);
-            impl_->audioPkt->stream_index = impl_->audioStream->index;
-            const bool written = writePacket(true, error);
-            av_packet_unref(impl_->audioPkt);
-            if (!written)
-            {
-                return false;
-            }
-        }
-        if (ret != AVERROR(EAGAIN) && ret != AVERROR_EOF)
-        {
-            setErr(error, "AAC packet encoding failed: " + ffErr(ret));
-            return false;
-        }
+        setErr(error, "Audio timestamp gap exceeds the recording recovery limit"); return false;
     }
-    return true;
+    int ret = av_frame_get_buffer(frame, 0);
+    if (ret >= 0)
+    {
+        std::memcpy(frame->data[0], data, bytes);
+        impl_->nextAudioInputPts = frame->pts + frame->nb_samples;
+        ret = av_buffersrc_add_frame_flags(impl_->audioSource, frame, AV_BUFFERSRC_FLAG_KEEP_REF);
+    }
+    av_frame_free(&frame);
+    if (ret < 0) { setErr(error, "Audio filter input failed: " + ffErr(ret)); return false; }
+    return drainFilter(true, error);
 #endif
 }
+
 
 bool FfmpegVideoRecorder::writeFrame(const FfmpegVideoFrameView &view, std::string *error)
 {
@@ -692,7 +715,10 @@ bool FfmpegVideoRecorder::writeFrame(const FfmpegVideoFrameView &view, std::stri
     frame->format = dstFmt;
     frame->width = cfg_.width;
     frame->height = cfg_.height;
-    frame->pts = view.pts;
+    frame->pts = view.timeline_pts_ns >= 0 ? view.timeline_pts_ns : av_rescale_q(
+        view.pts, impl_->codec->time_base, AVRational{1, 1'000'000'000});
+    frame->duration = av_rescale_q(1, impl_->codec->time_base, AVRational{1, 1'000'000'000});
+    impl_->videoEndNs = frame->pts + frame->duration;
 
     int ret = av_frame_get_buffer(frame, 32);
     if (ret < 0)
@@ -733,37 +759,13 @@ bool FfmpegVideoRecorder::writeFrame(const FfmpegVideoFrameView &view, std::stri
         return false;
     }
 
-    ret = avcodec_send_frame(impl_->codec, frame);
+    ret = av_buffersrc_add_frame_flags(impl_->videoSource, frame, AV_BUFFERSRC_FLAG_KEEP_REF);
     av_frame_free(&frame);
-    if (ret < 0)
-    {
-        setErr(error, "avcodec_send_frame failed: " + ffErr(ret));
-        return false;
-    }
-
-    while (true)
-    {
-        ret = avcodec_receive_packet(impl_->codec, impl_->pkt);
-        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
-            break;
-        if (ret < 0)
-        {
-            setErr(error, "avcodec_receive_packet failed: " + ffErr(ret));
-            return false;
-        }
-
-        av_packet_rescale_ts(impl_->pkt, impl_->codec->time_base, impl_->stream->time_base);
-        impl_->pkt->stream_index = impl_->stream->index;
-        const bool written = writePacket(false, error);
-        av_packet_unref(impl_->pkt);
-        if (!written)
-        {
-            return false;
-        }
-    }
-    return true;
+    if (ret < 0) { setErr(error, "Video filter input failed: " + ffErr(ret)); return false; }
+    return drainFilter(false, error);
 #endif
 }
+
 
 bool FfmpegVideoRecorder::checkStorage(std::string *error)
 {
@@ -850,6 +852,7 @@ bool FfmpegVideoRecorder::nextSegment(int64_t originNs, std::string *error)
         setErr(error, "Cannot open recording segment " + path.u8string() + ": " + ffErr(ret));
         return false;
     }
+    output_files_.push_back(path.u8string());
     const std::string oldPath = impl_->fmt->url ? impl_->fmt->url : cfg_.path;
     AVFormatContext *old = impl_->fmt;
     impl_->fmt = next;
@@ -1003,6 +1006,14 @@ bool FfmpegVideoRecorder::writeMuxPacket(bool audio, AVPacket *packet, std::stri
             return false;
         }
     }
+    // Measure the global presentation timeline before segment rebasing and before
+    // the muxer consumes the packet. Ignore negative encoder priming at the start.
+    const int64_t packetPts = packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
+    const int64_t beginNs = packetPts == AV_NOPTS_VALUE ? AV_NOPTS_VALUE :
+        av_rescale_q(packetPts, stream->time_base, AVRational{1, 1'000'000'000});
+    const int64_t endNs = packetPts == AV_NOPTS_VALUE ? AV_NOPTS_VALUE :
+        av_rescale_q(packetPts + (std::max)(int64_t{0}, packet->duration),
+                     stream->time_base, AVRational{1, 1'000'000'000});
     const int64_t offset = av_rescale_q(segment_origin_ns_, AVRational{1, 1'000'000'000}, stream->time_base);
     if (packet->pts != AV_NOPTS_VALUE) packet->pts -= offset;
     if (packet->dts != AV_NOPTS_VALUE) packet->dts -= offset;
@@ -1014,6 +1025,12 @@ bool FfmpegVideoRecorder::writeMuxPacket(bool audio, AVPacket *packet, std::stri
         setErr(error, "Recording write failed: " + ffErr(ret < 0 ? ret : impl_->fmt->pb->error) +
                       " | " + cfg_.path + " | segment " + std::to_string(segment_index_));
         return false;
+    }
+    if (beginNs != AV_NOPTS_VALUE && endNs > 0)
+    {
+        first_pts_ns_ = (std::min)(first_pts_ns_, (std::max)(int64_t{0}, beginNs));
+        last_end_ns_ = (std::max)(last_end_ns_, endNs);
+        duration_ns_ = static_cast<uint64_t>(last_end_ns_ - first_pts_ns_);
     }
     return true;
 #else
@@ -1034,64 +1051,18 @@ bool FfmpegVideoRecorder::close(std::string *error)
 #ifdef CAPTURE_ENABLE_FFMPEG
     if (impl_ && impl_->codec && impl_->fmt && opened_ && impl_->headerWritten)
     {
-        avcodec_send_frame(impl_->codec, nullptr);
-        while (true)
+        // Release fps lookahead and resampler delay before flushing the encoders.
+        int filterRet = av_buffersrc_close(impl_->videoSource, impl_->videoEndNs, 0);
+        if (filterRet < 0) { setErr(error, "Video filter EOF failed: " + ffErr(filterRet)); success = false; }
+        else if (!drainFilter(false, error)) success = false;
+        if (impl_->audioSource)
         {
-            int ret = avcodec_receive_packet(impl_->codec, impl_->pkt);
-            if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
-                break;
-            if (ret < 0)
-                break;
-            av_packet_rescale_ts(impl_->pkt, impl_->codec->time_base, impl_->stream->time_base);
-            impl_->pkt->stream_index = impl_->stream->index;
-            if (!writePacket(false, error)) success = false;
-            av_packet_unref(impl_->pkt);
+            filterRet = av_buffersrc_add_frame_flags(impl_->audioSource, nullptr, 0);
+            if (filterRet < 0) { setErr(error, "Audio filter EOF failed: " + ffErr(filterRet)); success = false; }
+            else if (!drainFilter(true, error)) success = false;
         }
-        if (impl_->audioCodec)
-        {
-            // Do not discard the final partial AAC frame when stopping.
-            const int remaining = av_audio_fifo_size(impl_->audioFifo);
-            if (remaining > 0)
-            {
-                AVFrame *tail = av_frame_alloc();
-                int tailRet = AVERROR(ENOMEM);
-                if (tail)
-                {
-                    tail->nb_samples = remaining;
-                    tail->format = impl_->audioCodec->sample_fmt;
-                    tail->sample_rate = impl_->audioCodec->sample_rate;
-                    tail->pts = impl_->audioPts;
-                    av_channel_layout_copy(&tail->ch_layout, &impl_->audioCodec->ch_layout);
-                    tailRet = av_frame_get_buffer(tail, 0);
-                    if (tailRet >= 0)
-                        tailRet = av_audio_fifo_read(impl_->audioFifo,
-                            reinterpret_cast<void **>(tail->extended_data), remaining);
-                    if (tailRet >= 0) tailRet = avcodec_send_frame(impl_->audioCodec, tail);
-                    av_frame_free(&tail);
-                }
-                if (tailRet < 0)
-                {
-                    setErr(error, "AAC final frame failed: " + ffErr(tailRet));
-                    success = false;
-                }
-                while (avcodec_receive_packet(impl_->audioCodec, impl_->audioPkt) >= 0)
-                {
-                    av_packet_rescale_ts(impl_->audioPkt, impl_->audioCodec->time_base,
-                                         impl_->audioStream->time_base);
-                    if (!writePacket(true, error)) success = false;
-                    av_packet_unref(impl_->audioPkt);
-                }
-            }
-            avcodec_send_frame(impl_->audioCodec, nullptr);
-            while (avcodec_receive_packet(impl_->audioCodec, impl_->audioPkt) >= 0)
-            {
-                av_packet_rescale_ts(impl_->audioPkt, impl_->audioCodec->time_base,
-                                     impl_->audioStream->time_base);
-                impl_->audioPkt->stream_index = impl_->audioStream->index;
-                if (!writePacket(true, error)) success = false;
-                av_packet_unref(impl_->audioPkt);
-            }
-        }
+        if (!encodeFrame(false, nullptr, error)) success = false;
+        if (impl_->audioCodec && !encodeFrame(true, nullptr, error)) success = false;
         if (!drainPackets(true, error)) success = false;
         const int trailerRet = av_write_trailer(impl_->fmt);
         if (trailerRet < 0)
@@ -1121,13 +1092,10 @@ bool FfmpegVideoRecorder::close(std::string *error)
             av_packet_free(&impl_->pkt);
         if (impl_->audioPkt)
             av_packet_free(&impl_->audioPkt);
-        if (impl_->audioFifo)
-        {
-            av_audio_fifo_free(impl_->audioFifo);
-            impl_->audioFifo = nullptr;
-        }
-        if (impl_->swr)
-            swr_free(&impl_->swr);
+        avfilter_graph_free(&impl_->videoGraph);
+        avfilter_graph_free(&impl_->audioGraph);
+        impl_->videoSource = impl_->videoSink = nullptr;
+        impl_->audioSource = impl_->audioSink = nullptr;
         if (impl_->audioCodec)
             avcodec_free_context(&impl_->audioCodec);
         if (impl_->codec)
@@ -1148,8 +1116,8 @@ bool FfmpegVideoRecorder::close(std::string *error)
         }
         impl_->stream = nullptr;
         impl_->audioStream = nullptr;
-        impl_->audioPts = 0;
-        impl_->audioTimelineInitialized = false;
+        impl_->nextAudioInputPts = 0;
+        impl_->videoEndNs = AV_NOPTS_VALUE;
         impl_->headerWritten = false;
     }
 #endif

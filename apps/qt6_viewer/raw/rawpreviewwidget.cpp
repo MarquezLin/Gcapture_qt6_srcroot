@@ -79,6 +79,7 @@ void RawPreviewWidget::setFrame(
 {
     frame_ = frame;
     dicomFrame_ = nullptr;
+    d3dFramePresented_ = false;
 
     preview_ =
         frame_
@@ -88,12 +89,24 @@ void RawPreviewWidget::setFrame(
     resetView();
 }
 
+void RawPreviewWidget::setTiffImage(const QImage &image)
+{
+    frame_ = nullptr;
+    dicomFrame_ = nullptr;
+    d3dFramePresented_ = false;
+    preview_ = image;
+    resetView();
+    if (isVisible())
+        updateD3dPreview();
+}
+
 void RawPreviewWidget::setDicomFrame(
     const DicomFrame *frame,
     const QImage &displayImage)
 {
     frame_ = nullptr;
     dicomFrame_ = frame;
+    d3dFramePresented_ = false;
 
     preview_ = displayImage;
 
@@ -148,10 +161,11 @@ void RawPreviewWidget::actualSize()
 
 void RawPreviewWidget::updateD3dPreview()
 {
+    d3dFramePresented_ = false;
     const bool nativeYbr422 = dicomFrame_ && dicomFrame_->hasNativeYbrFull422Frame();
     const bool gray16 = preview_.format() == QImage::Format_Grayscale16;
     const bool rgba16 = preview_.format() == QImage::Format_RGBA64;
-    if (!d3dReady_ || !previewHandle_ || !dicomFrame_ || preview_.isNull() ||
+    if (!d3dReady_ || !previewHandle_ || frame_ || preview_.isNull() ||
         (!nativeYbr422 && !gray16 && !rgba16))
     {
         if (d3dSurface_)
@@ -161,6 +175,7 @@ void RawPreviewWidget::updateD3dPreview()
 
     // Size the HWND before the worker creates/resizes its swapchain for this
     // frame; otherwise the first present can use the child's default size.
+    d3dFramePresented_ = true;
     updateD3dSurfaceGeometry();
     auto handle = static_cast<gvfg_playback>(previewHandle_);
     const int sourceBitDepth = nativeYbr422 ? dicomFrame_->bitsStored : 16;
@@ -185,10 +200,9 @@ void RawPreviewWidget::updateD3dPreview()
 
     if (gvfg_playback_present_image(handle, &frame) != GVFG_PLAYBACK_OK)
     {
+        d3dFramePresented_ = false;
         d3dSurface_->hide();
-        return;
     }
-
 }
 
 void RawPreviewWidget::updateD3dSurfaceGeometry()
@@ -198,7 +212,7 @@ void RawPreviewWidget::updateD3dSurfaceGeometry()
 
     // A native child covers its parent's QPainter output. Keep the existing
     // high-zoom grid/value renderer available once pixel inspection begins.
-    const bool useD3d = isVisible() && d3dReady_ && dicomFrame_ &&
+    const bool useD3d = isVisible() && d3dFramePresented_ &&
                         !preview_.isNull() && zoom_ < 10.0;
     if (!useD3d)
     {
@@ -234,8 +248,7 @@ QPointF RawPreviewWidget::imageTopLeft() const
 
 QPoint RawPreviewWidget::imagePixelAt(const QPointF &pos) const
 {
-    if ((!frame_ && !dicomFrame_) ||
-        preview_.isNull())
+    if (preview_.isNull())
     {
         return {-1, -1};
     }
@@ -252,12 +265,31 @@ QPoint RawPreviewWidget::imagePixelAt(const QPointF &pos) const
     return {x, y};
 }
 
+QString RawPreviewWidget::tiffSampleText(int x, int y, bool multiline) const
+{
+    const auto number = [this](unsigned value) {
+        return hexadecimal_ ? QStringLiteral("0x%1").arg(value, 0, 16)
+                            : QString::number(value);
+    };
+    if (preview_.format() == QImage::Format_Grayscale16)
+    {
+        const auto *row = reinterpret_cast<const quint16 *>(preview_.constScanLine(y));
+        return number(row[x]);
+    }
+    const QColor color = preview_.pixelColor(x, y);
+    const QRgba64 rgba = color.rgba64();
+    const bool highDepth = preview_.format() == QImage::Format_RGBA64;
+    return (multiline ? QStringLiteral("R %1\nG %2\nB %3") : QStringLiteral("R %1  G %2  B %3"))
+        .arg(number(highDepth ? rgba.red() : color.red()),
+             number(highDepth ? rgba.green() : color.green()),
+             number(highDepth ? rgba.blue() : color.blue()));
+}
+
 void RawPreviewWidget::paintEvent(QPaintEvent *)
 {
     QPainter p(this);
     p.fillRect(rect(), QColor(20, 20, 20));
-    if ((!frame_ && !dicomFrame_) ||
-        preview_.isNull())
+    if (preview_.isNull())
     {
         return;
     }
@@ -314,6 +346,8 @@ void RawPreviewWidget::paintEvent(QPaintEvent *)
                         y,
                         hexadecimal_);
             }
+            else
+                text = tiffSampleText(x, y, true);
 
             p.drawText(
                 cell.adjusted(2, 2, -2, -2),
@@ -385,6 +419,14 @@ void RawPreviewWidget::mouseMoveEvent(QMouseEvent *event)
                     pixel.x(),
                     pixel.y(),
                     hexadecimal_);
+        }
+        else
+        {
+            const bool highDepth = preview_.format() == QImage::Format_RGBA64 ||
+                                   preview_.format() == QImage::Format_Grayscale16;
+            text = tr("Pixel (%1, %2) · %3-bit decoded values · %4")
+                       .arg(pixel.x()).arg(pixel.y()).arg(highDepth ? 16 : 8)
+                       .arg(tiffSampleText(pixel.x(), pixel.y(), false));
         }
     }
 

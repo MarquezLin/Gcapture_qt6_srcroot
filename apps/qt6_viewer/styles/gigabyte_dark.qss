@@ -230,7 +230,8 @@ QDialog#gvfgOsdTool QTabBar::tab:hover:!selected {
     color: #ecf6ff;
 }
 
-QDialog#gvfgOsdTool QSpinBox {
+QDialog#gvfgOsdTool QSpinBox,
+QSpinBox#spinRecordingAudioOffset {
     background: #080e15;
     color: #d8e6f3;
     border: 1px solid #2a4358;
@@ -242,11 +243,14 @@ QDialog#gvfgOsdTool QSpinBox {
 }
 
 QDialog#gvfgOsdTool QSpinBox:hover,
-QDialog#gvfgOsdTool QSpinBox:focus {
+QDialog#gvfgOsdTool QSpinBox:focus,
+QSpinBox#spinRecordingAudioOffset:hover,
+QSpinBox#spinRecordingAudioOffset:focus {
     border-color: #2aa7ff;
 }
 
-QDialog#gvfgOsdTool QSpinBox QLineEdit {
+QDialog#gvfgOsdTool QSpinBox QLineEdit,
+QSpinBox#spinRecordingAudioOffset QLineEdit {
     background: transparent;
     color: #d8e6f3;
     border: 0;
@@ -256,59 +260,85 @@ QDialog#gvfgOsdTool QSpinBox QLineEdit {
     selection-color: #ffffff;
 }
 
-QDialog#gvfgOsdTool QSpinBox:disabled {
+QDialog#gvfgOsdTool QSpinBox:disabled,
+QSpinBox#spinRecordingAudioOffset:disabled {
     background: #0b1016;
     color: #627283;
     border-color: #1d2b38;
 }
 
-QDialog#gvfgOsdTool QSpinBox QLineEdit:disabled {
+QDialog#gvfgOsdTool QSpinBox QLineEdit:disabled,
+QSpinBox#spinRecordingAudioOffset QLineEdit:disabled {
     color: #627283;
 }
 
 QDialog#gvfgOsdTool QSpinBox::up-button,
-QDialog#gvfgOsdTool QSpinBox::down-button {
+QDialog#gvfgOsdTool QSpinBox::down-button,
+QSpinBox#spinRecordingAudioOffset::up-button,
+QSpinBox#spinRecordingAudioOffset::down-button {
     subcontrol-origin: border;
     width: 24px;
     background: #162536;
     border-left: 1px solid #2a4358;
 }
 
-QDialog#gvfgOsdTool QSpinBox::up-button {
+QDialog#gvfgOsdTool QSpinBox::up-button,
+QSpinBox#spinRecordingAudioOffset::up-button {
     subcontrol-position: top right;
     border-top-right-radius: 5px;
 }
 
-QDialog#gvfgOsdTool QSpinBox::down-button {
+QDialog#gvfgOsdTool QSpinBox::down-button,
+QSpinBox#spinRecordingAudioOffset::down-button {
     subcontrol-position: bottom right;
     border-bottom-right-radius: 5px;
 }
 
 QDialog#gvfgOsdTool QSpinBox::up-button:hover,
-QDialog#gvfgOsdTool QSpinBox::down-button:hover {
+QDialog#gvfgOsdTool QSpinBox::down-button:hover,
+QSpinBox#spinRecordingAudioOffset::up-button:hover,
+QSpinBox#spinRecordingAudioOffset::down-button:hover {
     background: #1f3449;
 }
 
 QDialog#gvfgOsdTool QSpinBox::up-button:pressed,
-QDialog#gvfgOsdTool QSpinBox::down-button:pressed {
+QDialog#gvfgOsdTool QSpinBox::down-button:pressed,
+QSpinBox#spinRecordingAudioOffset::up-button:pressed,
+QSpinBox#spinRecordingAudioOffset::down-button:pressed {
     background: #0f6da7;
 }
 
 QDialog#gvfgOsdTool QSpinBox::up-button:disabled,
-QDialog#gvfgOsdTool QSpinBox::down-button:disabled {
+QDialog#gvfgOsdTool QSpinBox::down-button:disabled,
+QSpinBox#spinRecordingAudioOffset::up-button:disabled,
+QSpinBox#spinRecordingAudioOffset::down-button:disabled {
     background: #111821;
 }
 
-QDialog#gvfgOsdTool QSpinBox::up-arrow {
+QDialog#gvfgOsdTool QSpinBox::up-arrow,
+QSpinBox#spinRecordingAudioOffset::up-arrow {
     image: url(:/new/prefix1/image/icon_chevron_up.svg);
     width: 12px;
     height: 12px;
 }
 
-QDialog#gvfgOsdTool QSpinBox::down-arrow {
+QDialog#gvfgOsdTool QSpinBox::down-arrow,
+QSpinBox#spinRecordingAudioOffset::down-arrow {
     image: url(:/new/prefix1/image/icon_chevron_down.svg);
     width: 12px;
     height: 12px;
+}
+
+/* Match the recording controls' combo-box surface and height. */
+QSpinBox#spinRecordingAudioOffset {
+    background: #0a1119;
+    color: #e2edf7;
+    padding: 7px 32px 7px 10px;
+}
+
+QSpinBox#spinRecordingAudioOffset:disabled {
+    background: #0b1016;
+    color: #627283;
 }
 
 QAbstractItemView {

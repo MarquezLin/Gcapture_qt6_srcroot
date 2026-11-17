@@ -607,7 +607,22 @@ QPushButton#btnStop:pressed {
              </property>
             </widget>
            </item>
-           <item row="4" column="0" colspan="2">
+           <item row="4" column="0">
+            <widget class="QLabel" name="labelRecordingAudioOffset">
+             <property name="text"><string>Recording audio offset</string></property>
+            </widget>
+           </item>
+           <item row="4" column="1">
+            <widget class="QSpinBox" name="spinRecordingAudioOffset">
+             <property name="toolTip"><string>GVFG recording only. Positive delays audio; negative advances audio and trims samples before the recording start. Saved for the next recording. Does not affect live A/V Sync.</string></property>
+             <property name="suffix"><string> ms</string></property>
+             <property name="minimum"><number>-500</number></property>
+             <property name="maximum"><number>500</number></property>
+             <property name="singleStep"><number>10</number></property>
+             <property name="value"><number>0</number></property>
+            </widget>
+           </item>
+           <item row="5" column="0" colspan="2">
             <widget class="QPushButton" name="btnShowEdid">
              <property name="minimumSize">
               <size>
@@ -624,7 +639,7 @@ QPushButton#btnStop:pressed {
              </property>
             </widget>
            </item>
-           <item row="5" column="0" colspan="2">
+           <item row="6" column="0" colspan="2">
             <widget class="QPushButton" name="btnOpenRawInspector">
              <property name="enabled">
               <bool>false</bool>
@@ -636,7 +651,7 @@ QPushButton#btnStop:pressed {
               </size>
              </property>
              <property name="text">
-              <string>Open RAW Pixel Inspector</string>
+              <string>Open Pixel Inspector</string>
              </property>
              <property name="icon">
               <iconset resource="../resources.qrc">
@@ -1061,7 +1076,7 @@ QPushButton#btnStop:pressed {
     <bool>true</bool>
    </property>
    <property name="text">
-    <string>Open RAW Pixel Inspector...</string>
+    <string>Open Pixel Inspector...</string>
    </property>
   </action>
   <action name="actionDebugLog">

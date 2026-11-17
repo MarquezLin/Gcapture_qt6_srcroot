@@ -87,11 +87,18 @@ public:
     gvfg_audio_format_t audioFormat() const { return audioFormat_; }
     void setAudioVolume(float volume);
     bool startRecording(const QString &path, int fpsNum, int fpsDen, int bitrateKbps,
-                        uint32_t segmentDurationSeconds, QString *error);
+                        uint32_t segmentDurationSeconds, int audioOffsetMs, QString *error);
     void stopRecording();
     bool isRecording() const;
     uint64_t recordingFrames() const;
     uint64_t recordingDroppedFrames() const;
+    struct RecordingSummary
+    {
+        QStringList files;
+        uint64_t durationNs = 0;
+        bool finalized = false;
+    };
+    RecordingSummary recordingSummary() const;
     QImage captureSnapshot(int timeoutMs, QString *error);
     Snapshot captureSnapshotData(int timeoutMs, QString *error);
 
@@ -186,6 +193,7 @@ private:
     bool recording_ = false;
     uint64_t recordingFrames_ = 0;
     uint64_t recordingDroppedFrames_ = 0;
+    RecordingSummary recordingSummary_;
     int recordingWidth_ = 0;
     int recordingHeight_ = 0;
     int recordingPixelFormat_ = GVFG_PIXFMT_UNKNOWN;
@@ -197,6 +205,7 @@ private:
         int fpsDen = 1;
         int bitrateKbps = 8000;
         uint32_t segmentDurationSeconds = 600;
+        int audioOffsetMs = 0;
     };
 
     bool recordingOpenPending_ = false;
@@ -204,7 +213,6 @@ private:
     bool recordingCopyInProgress_ = false;
     QString recordingStartError_;
     uint64_t recordingTimelineOriginNs_ = 0;
-    int64_t recordingLastVideoPts_ = -1;
     RecordingConfig recordingConfig_;
     static constexpr size_t kRecordingSlotCount = 4;
     struct RecordingSlot

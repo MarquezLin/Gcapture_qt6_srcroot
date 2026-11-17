@@ -20,9 +20,104 @@
 #include <QSpinBox>
 #include <QVBoxLayout>
 
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <wincodec.h>
+#include <wrl/client.h>
+#include <limits>
+#endif
+
+namespace
+{
+bool isTiff(const QFileInfo &file)
+{
+    const QString suffix = file.suffix().toLower();
+    return suffix == QStringLiteral("tif") || suffix == QStringLiteral("tiff");
+}
+
+#ifdef Q_OS_WIN
+QImage decodeTiff(const QString &path)
+{
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    GUID container{}, sourceFormat{};
+    UINT width = 0, height = 0;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->CreateDecoderFromFilename(path.toStdWString().c_str(), nullptr,
+                                                  GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder)) ||
+        FAILED(decoder->GetContainerFormat(&container)) ||
+        !IsEqualGUID(container, GUID_ContainerFormatTiff) ||
+        FAILED(decoder->GetFrame(0, &frame)) ||
+        FAILED(frame->GetPixelFormat(&sourceFormat)) ||
+        FAILED(frame->GetSize(&width, &height)) || !width || !height)
+        return {};
+
+    ComPtr<IWICComponentInfo> component;
+    ComPtr<IWICPixelFormatInfo> pixelInfo;
+    UINT bits = 0, channels = 0;
+    if (FAILED(factory->CreateComponentInfo(sourceFormat, &component)) ||
+        FAILED(component.As(&pixelInfo)) ||
+        FAILED(pixelInfo->GetBitsPerPixel(&bits)) ||
+        FAILED(pixelInfo->GetChannelCount(&channels)) || !channels)
+        return {};
+
+    const bool gray16 = IsEqualGUID(sourceFormat, GUID_WICPixelFormat16bppGray);
+    const bool highDepth = bits > 8 * channels;
+    const auto format = gray16 ? QImage::Format_Grayscale16
+                               : highDepth ? QImage::Format_RGBA64 : QImage::Format_ARGB32;
+    if (width > unsigned(std::numeric_limits<int>::max()) ||
+        quint64(width) * height > std::numeric_limits<UINT>::max() / (highDepth ? 8u : 4u))
+        return {};
+
+    QImage image(int(width), int(height), format);
+    if (image.isNull())
+        return {};
+
+    ComPtr<IWICBitmapSource> source;
+    if (gray16)
+        frame.As(&source);
+    else
+    {
+        ComPtr<IWICFormatConverter> converter;
+        const GUID &target = highDepth ? GUID_WICPixelFormat64bppRGBA : GUID_WICPixelFormat32bppBGRA;
+        if (FAILED(factory->CreateFormatConverter(&converter)) ||
+            FAILED(converter->Initialize(frame.Get(), target, WICBitmapDitherTypeNone,
+                                         nullptr, 0.0, WICBitmapPaletteTypeCustom)))
+            return {};
+        converter.As(&source);
+    }
+    if (!source || FAILED(source->CopyPixels(nullptr, UINT(image.bytesPerLine()),
+                                             UINT(image.sizeInBytes()), image.bits())))
+        return {};
+    return image;
+}
+#endif
+
+QImage loadTiff(const QString &path)
+{
+#ifdef Q_OS_WIN
+    const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE)
+        return {};
+    const QImage image = decodeTiff(path);
+    if (SUCCEEDED(hr))
+        CoUninitialize();
+    return image;
+#else
+    return QImage(path, "TIFF");
+#endif
+}
+}
+
 RawInspectorDialog::RawInspectorDialog(QWidget *parent) : QDialog(parent)
 {
-    setWindowTitle(QStringLiteral("RAW Pixel Inspector"));
+    setWindowTitle(QStringLiteral("Pixel Inspector"));
     resize(1200, 780);
 
     auto *layout = new QVBoxLayout(this);
@@ -56,7 +151,7 @@ RawInspectorDialog::RawInspectorDialog(QWidget *parent) : QDialog(parent)
     heightSpin_->setValue(1080);
     strideSpin_->setValue(3840);
     hexCheck_ = new QCheckBox(QStringLiteral("Hex values"), this);
-    auto *reload = new QPushButton(QStringLiteral("Load / Apply"), this);
+    reloadButton_ = new QPushButton(QStringLiteral("Load / Apply"), this);
     formatRow->addWidget(new QLabel(QStringLiteral("Format:"), this));
     formatRow->addWidget(formatCombo_, 1);
     formatRow->addWidget(new QLabel(QStringLiteral("Width:"), this));
@@ -66,7 +161,7 @@ RawInspectorDialog::RawInspectorDialog(QWidget *parent) : QDialog(parent)
     formatRow->addWidget(new QLabel(QStringLiteral("Stride:"), this));
     formatRow->addWidget(strideSpin_);
     formatRow->addWidget(hexCheck_);
-    formatRow->addWidget(reload);
+    formatRow->addWidget(reloadButton_);
     layout->addLayout(formatRow);
 
     viewer_ = new RawPreviewWidget(this);
@@ -95,7 +190,7 @@ RawInspectorDialog::RawInspectorDialog(QWidget *parent) : QDialog(parent)
 
     connect(formatCombo_, &QComboBox::currentIndexChanged, this, &RawInspectorDialog::applyFormatDefaults);
     connect(widthSpin_, qOverload<int>(&QSpinBox::valueChanged), this, &RawInspectorDialog::applyFormatDefaults);
-    connect(reload, &QPushButton::clicked, this, &RawInspectorDialog::loadCurrent);
+    connect(reloadButton_, &QPushButton::clicked, this, &RawInspectorDialog::loadCurrent);
     connect(openFileButton, &QPushButton::clicked, this, &RawInspectorDialog::chooseFile);
     connect(previousFileButton_, &QPushButton::clicked, this, [this]()
             { navigateFile(-1); });
@@ -156,6 +251,27 @@ bool RawInspectorDialog::openFile(
     fileLabel_->setToolTip(path_);
 
     refreshFileNavigation();
+    const bool tiff = isTiff(QFileInfo(path_));
+    formatCombo_->setEnabled(!tiff);
+    widthSpin_->setEnabled(!tiff);
+    heightSpin_->setEnabled(!tiff);
+    strideSpin_->setEnabled(!tiff);
+    reloadButton_->setEnabled(!tiff);
+    if (tiff)
+    {
+        frame_ = {};
+        const QImage image = loadTiff(path_);
+        viewer_->setTiffImage(image);
+        if (image.isNull())
+        {
+            pixelLabel_->clear();
+            QMessageBox::warning(this, tr("Pixel Inspector"),
+                                 tr("Could not decode the first image in this TIFF file."));
+            return false;
+        }
+        pixelLabel_->setText(tr("TIFF · %1 × %2").arg(image.width()).arg(image.height()));
+        return true;
+    }
     inferFromFileName(path_);
 
     loadCurrent();
@@ -167,10 +283,10 @@ void RawInspectorDialog::chooseFile()
 {
     const QString path = QFileDialog::getOpenFileName(
         this,
-        QStringLiteral("Open RAW Frame"),
+        tr("Open RAW or TIFF"),
         QFileInfo(path_).absolutePath(),
         QStringLiteral(
-            "RAW Frame Files (*.raw);;"
+            "RAW and TIFF Files (*.raw *.tif *.tiff);;"
             "All Files (*.*)"));
     if (!path.isEmpty())
         openFile(path);
@@ -179,29 +295,30 @@ void RawInspectorDialog::chooseFile()
 void RawInspectorDialog::navigateFile(int offset)
 {
     const int target = currentFileIndex_ + offset;
-    if (target >= 0 && target < siblingRawFiles_.size())
-        openFile(siblingRawFiles_.at(target));
+    if (target >= 0 && target < siblingFiles_.size())
+        openFile(siblingFiles_.at(target));
 }
 
 void RawInspectorDialog::refreshFileNavigation()
 {
-    siblingRawFiles_.clear();
+    siblingFiles_.clear();
     currentFileIndex_ = -1;
 
     const QFileInfo current(path_);
     const QFileInfoList entries = QDir(current.absolutePath()).entryInfoList(QDir::Files | QDir::Readable, QDir::Name | QDir::IgnoreCase);
     for (const QFileInfo &entry : entries)
     {
-        if (entry.suffix().compare(QStringLiteral("raw"), Qt::CaseInsensitive) != 0)
+        if (isTiff(current) ? !isTiff(entry)
+                            : entry.suffix().compare(QStringLiteral("raw"), Qt::CaseInsensitive) != 0)
             continue;
-        siblingRawFiles_.push_back(entry.absoluteFilePath());
+        siblingFiles_.push_back(entry.absoluteFilePath());
         if (entry.absoluteFilePath().compare(current.absoluteFilePath(), Qt::CaseInsensitive) == 0)
-            currentFileIndex_ = siblingRawFiles_.size() - 1;
+            currentFileIndex_ = siblingFiles_.size() - 1;
     }
 
     previousFileButton_->setEnabled(currentFileIndex_ > 0);
     nextFileButton_->setEnabled(currentFileIndex_ >= 0 &&
-                                currentFileIndex_ + 1 < siblingRawFiles_.size());
+                                currentFileIndex_ + 1 < siblingFiles_.size());
 }
 
 void RawInspectorDialog::inferFromFileName(const QString &path)
@@ -307,7 +424,7 @@ void RawInspectorDialog::loadCurrent()
         QMessageBox::warning(
             this,
             QStringLiteral(
-                "RAW Pixel Inspector"),
+                "Pixel Inspector"),
             error);
 
         return;
