@@ -9,10 +9,17 @@ Required FFmpeg build properties:
 - The FFmpeg configure line does not contain `--enable-nonfree`.
 - GPL-only encoders are not used by the SDK recorder.
 
-The DShow recorder prefers LGPL-compatible FFmpeg encoders:
+The SDK recorder (GVFG and DShow recording) tries LGPL-compatible FFmpeg encoders in this order and
+uses the first one that opens:
 
 - `h264_qsv`, then `libopenh264`, for 8-bit H.264/AVC output.
-- `hevc_qsv`, then `libkvazaar`, for HEVC/H.265 output from 10-bit input formats.
+- `hevc_qsv`, then `libkvazaar`, for HEVC/H.265 output from 10-bit input formats (DShow only;
+  GVFG recording always writes H.264).
+
+The Quick Sync encoders open only on PCs with Intel graphics. Other PCs fall back to the software
+encoder, and the viewer log shows `[GVFG][record] video_encoder=<name>`, with the encoder that failed
+to open under `skipped:`. `libkvazaar` in the bundled build encodes 8-bit 4:2:0 only, so without Quick
+Sync a 10-bit source is recorded as HEVC Main (8-bit), not Main10.
 
 Before shipping:
 

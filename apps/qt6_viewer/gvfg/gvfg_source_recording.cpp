@@ -2,6 +2,8 @@
 
 #include "ffmpeg_video_recorder.h"
 
+#include <QDebug>
+
 #include <cstring>
 #include <limits>
 #include <new>
@@ -391,6 +393,12 @@ void GvfgSource::recordingLoop()
         recordingCv_.notify_all();
         return;
     }
+    qInfo().noquote() << QStringLiteral("[GVFG][record] video_encoder=%1%2")
+                             .arg(QString::fromStdString(recorder.videoEncoderName()),
+                                  recorder.videoEncoderSkipped().empty()
+                                      ? QString()
+                                      : QStringLiteral(" (skipped: %1)")
+                                            .arg(QString::fromStdString(recorder.videoEncoderSkipped())));
     bool startCancelled = false;
     {
         std::lock_guard<std::mutex> lock(recordingMutex_);

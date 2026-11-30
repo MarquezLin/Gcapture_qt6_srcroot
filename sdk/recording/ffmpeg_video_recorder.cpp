@@ -122,17 +122,9 @@ static bool wantsHevcMain10(FfmpegVideoPixelFormat fmt, bool force)
            fmt == FfmpegVideoPixelFormat::Y210;
 }
 
-static const AVCodec *findEncoderByNameList(const char *const *names)
-{
-    for (const char *const *name = names; *name; ++name)
-    {
-        if (const AVCodec *codec = avcodec_find_encoder_by_name(*name))
-            return codec;
-    }
-    return nullptr;
-}
-
-static const AVCodec *findReleaseEncoder(bool useHevc)
+// Preference order. The Quick Sync encoders exist in every build but open only on
+// PCs with Intel graphics, so open() tries each one and keeps the first that opens.
+static const char *const *releaseEncoderNames(bool useHevc)
 {
     static const char *const h264Encoders[] = {
         "h264_qsv",
@@ -144,7 +136,7 @@ static const AVCodec *findReleaseEncoder(bool useHevc)
         "libkvazaar",
         nullptr,
     };
-    return findEncoderByNameList(useHevc ? hevcEncoders : h264Encoders);
+    return useHevc ? hevcEncoders : h264Encoders;
 }
 
 static bool codecSupportsPixFmt(const AVCodec *codec, AVPixelFormat fmt)
@@ -191,6 +183,57 @@ static AVPixelFormat chooseOutputFormat(const AVCodec *codec, bool useHevc)
             return *p;
     }
     return codec && codec->pix_fmts ? codec->pix_fmts[0] : (useHevc ? AV_PIX_FMT_YUV420P10LE : AV_PIX_FMT_YUV420P);
+}
+
+static AVCodecContext *openVideoEncoder(const AVCodec *codec, const FfmpegVideoRecordConfig &cfg,
+                                        bool useHevc, bool globalHeader, std::string *error)
+{
+    const char *name = codec->name ? codec->name : "unknown encoder";
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    if (!ctx)
+    {
+        setErr(error, std::string("avcodec_alloc_context3 failed for ") + name);
+        return nullptr;
+    }
+
+    ctx->codec_id = codec->id;
+    ctx->codec_type = AVMEDIA_TYPE_VIDEO;
+    ctx->width = cfg.width;
+    ctx->height = cfg.height;
+    ctx->pix_fmt = chooseOutputFormat(codec, useHevc);
+    ctx->time_base = AVRational{cfg.fps_den, cfg.fps_num};
+    ctx->framerate = AVRational{cfg.fps_num, cfg.fps_den};
+    ctx->bit_rate = static_cast<int64_t>(cfg.bitrate_kbps) * 1000;
+    ctx->gop_size = std::max(1, cfg.fps_num / std::max(1, cfg.fps_den));
+    ctx->max_b_frames = 0;
+
+    if (globalHeader)
+        ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+
+    av_opt_set(ctx->priv_data, "preset", "veryfast", 0);
+    if (useHevc)
+    {
+        av_opt_set(ctx->priv_data, "profile", "main10", 0);
+        av_opt_set(ctx->priv_data, "x265-params", "repeat-headers=1", 0);
+    }
+    else
+    {
+        av_opt_set(ctx->priv_data, "tune", "zerolatency", 0);
+    }
+
+    const int ret = avcodec_open2(ctx, codec, nullptr);
+    if (ret < 0)
+    {
+        setErr(error,
+               std::string("avcodec_open2 failed for ") + name +
+                   " output=" + pixFmtName(ctx->pix_fmt) +
+                   " size=" + std::to_string(cfg.width) + "x" + std::to_string(cfg.height) +
+                   " fps=" + std::to_string(cfg.fps_num) + "/" + std::to_string(cfg.fps_den) +
+                   ": " + ffErr(ret));
+        avcodec_free_context(&ctx);
+        return nullptr;
+    }
+    return ctx;
 }
 
 static bool validateFrameView(const FfmpegVideoFrameView &view, AVPixelFormat srcFmt, std::string *error)
@@ -326,6 +369,8 @@ bool FfmpegVideoRecorder::open(const FfmpegVideoRecordConfig &cfg, std::string *
     }
 
     output_files_.clear();
+    video_encoder_name_.clear();
+    video_encoder_skipped_.clear();
     first_pts_ns_ = INT64_MAX;
     duration_ns_ = 0;
     last_end_ns_ = 0;
@@ -356,17 +401,6 @@ bool FfmpegVideoRecorder::open(const FfmpegVideoRecordConfig &cfg, std::string *
         return false;
     }
 
-    const AVCodec *codec = findReleaseEncoder(useHevc);
-    if (!codec)
-    {
-        setErr(error,
-               useHevc
-                   ? "HEVC Main10 encoder not found. Install an LGPL shared FFmpeg build with hevc_qsv or libkvazaar."
-                   : "H.264 encoder not found. Install an LGPL shared FFmpeg build with h264_qsv or libopenh264.");
-        close();
-        return false;
-    }
-
     impl_->stream = avformat_new_stream(impl_->fmt, nullptr);
     if (!impl_->stream)
     {
@@ -375,52 +409,35 @@ bool FfmpegVideoRecorder::open(const FfmpegVideoRecordConfig &cfg, std::string *
         return false;
     }
 
-    impl_->codec = avcodec_alloc_context3(codec);
-    if (!impl_->codec)
+    const bool globalHeader = (impl_->fmt->oformat->flags & AVFMT_GLOBALHEADER) != 0;
+    const AVCodec *codec = nullptr;
+    std::string skipped;
+    for (const char *const *name = releaseEncoderNames(useHevc); *name && !codec; ++name)
     {
-        setErr(error, "avcodec_alloc_context3 failed");
+        const AVCodec *candidate = avcodec_find_encoder_by_name(*name);
+        if (!candidate)
+            continue;
+        std::string failure;
+        impl_->codec = openVideoEncoder(candidate, cfg, useHevc, globalHeader, &failure);
+        if (impl_->codec)
+            codec = candidate;
+        else
+            skipped += (skipped.empty() ? "" : "; ") + failure;
+    }
+    if (!codec)
+    {
+        if (!skipped.empty())
+            setErr(error, skipped);
+        else
+            setErr(error,
+                   useHevc
+                       ? "HEVC Main10 encoder not found. Install an LGPL shared FFmpeg build with hevc_qsv or libkvazaar."
+                       : "H.264 encoder not found. Install an LGPL shared FFmpeg build with h264_qsv or libopenh264.");
         close();
         return false;
     }
-
-    impl_->codec->codec_id = codec->id;
-    impl_->codec->codec_type = AVMEDIA_TYPE_VIDEO;
-    impl_->codec->width = cfg.width;
-    impl_->codec->height = cfg.height;
-    impl_->codec->pix_fmt = chooseOutputFormat(codec, useHevc);
-    impl_->codec->time_base = AVRational{cfg.fps_den, cfg.fps_num};
-    impl_->codec->framerate = AVRational{cfg.fps_num, cfg.fps_den};
-    impl_->codec->bit_rate = static_cast<int64_t>(cfg.bitrate_kbps) * 1000;
-    impl_->codec->gop_size = std::max(1, cfg.fps_num / std::max(1, cfg.fps_den));
-    impl_->codec->max_b_frames = 0;
-
-    if (impl_->fmt->oformat->flags & AVFMT_GLOBALHEADER)
-        impl_->codec->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-
-    av_opt_set(impl_->codec->priv_data, "preset", "veryfast", 0);
-    if (useHevc)
-    {
-        av_opt_set(impl_->codec->priv_data, "profile", "main10", 0);
-        av_opt_set(impl_->codec->priv_data, "x265-params", "repeat-headers=1", 0);
-    }
-    else
-    {
-        av_opt_set(impl_->codec->priv_data, "tune", "zerolatency", 0);
-    }
-
-    ret = avcodec_open2(impl_->codec, codec, nullptr);
-    if (ret < 0)
-    {
-        setErr(error,
-               std::string("avcodec_open2 failed for ") +
-                   (codec->name ? codec->name : "unknown encoder") +
-                   " output=" + pixFmtName(impl_->codec->pix_fmt) +
-                   " size=" + std::to_string(cfg.width) + "x" + std::to_string(cfg.height) +
-                   " fps=" + std::to_string(cfg.fps_num) + "/" + std::to_string(cfg.fps_den) +
-                   ": " + ffErr(ret));
-        close();
-        return false;
-    }
+    video_encoder_name_ = codec->name ? codec->name : "";
+    video_encoder_skipped_ = skipped;
 
     ret = avcodec_parameters_from_context(impl_->stream->codecpar, impl_->codec);
     if (ret >= 0 && useHevc && impl_->stream && impl_->stream->codecpar)

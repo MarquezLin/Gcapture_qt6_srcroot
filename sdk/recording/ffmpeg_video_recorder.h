@@ -108,6 +108,9 @@ public:
     // Retained after close; only files created by this recording are included.
     const std::vector<std::string> &outputFiles() const { return output_files_; }
     uint64_t durationNs() const { return duration_ns_; }
+    // Set by a successful open(): the encoder in use, and the earlier choices that failed to open.
+    const std::string &videoEncoderName() const { return video_encoder_name_; }
+    const std::string &videoEncoderSkipped() const { return video_encoder_skipped_; }
 
 private:
     bool initializeFilters(std::string *error);
@@ -129,6 +132,8 @@ private:
     int64_t first_pts_ns_ = INT64_MAX;
     uint64_t duration_ns_ = 0;
     int64_t last_end_ns_ = 0;
+    std::string video_encoder_name_;
+    std::string video_encoder_skipped_;
 
     struct Impl;
     Impl *impl_ = nullptr;
