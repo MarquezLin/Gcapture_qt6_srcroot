@@ -557,11 +557,19 @@ void GvfgSource::setAudioVolume(float volume)
     if (playback_) gvfg_playback_set_volume(playback_, audioVolume_.load());
 }
 
+void GvfgSource::requestStop()
+{
+    {
+        std::lock_guard<std::mutex> lock(signalMutex_);
+        stopRequested_.store(true, std::memory_order_release);
+    }
+    signalCv_.notify_all();
+}
+
 void GvfgSource::stop()
 {
     running_ = false;
-    stopRequested_.store(true, std::memory_order_release);
-    signalCv_.notify_all();
+    requestStop();
     snapshotCv_.notify_all();
     if (readThread_.joinable())
         readThread_.join();
@@ -668,7 +676,7 @@ void GvfgSource::audioReadLoop()
         if (playbackStatus != GVFG_PLAYBACK_OK)
         {
             emit errorOccurred(QStringLiteral("GVFG audio playback stopped: %1").arg(QString::fromUtf8(gvfg_playback_strerror(playbackStatus))));
-            stopRequested_.store(true, std::memory_order_release);
+            requestStop();
             QMetaObject::invokeMethod(this, [this] { stop(); }, Qt::QueuedConnection);
             break;
         }
@@ -811,9 +819,12 @@ void GvfgSource::pollEvents()
         }
         else if (eventType == GVFG_EVENT_VIDEO_INPUT_PLUGIN)
         {
-            signalConnected_.store(true, std::memory_order_release);
             latestVideoTimestampNs_.store(0, std::memory_order_release);
             resetPlaybackTimeline();
+            {
+                std::lock_guard<std::mutex> lock(signalMutex_);
+                signalConnected_.store(true, std::memory_order_release);
+            }
             signalCv_.notify_all();
         }
         eventType = GVFG_EVENT_UNKNOWN;
@@ -1017,7 +1028,7 @@ void GvfgSource::readLoop()
                 {
                     // Release below before queued GUI teardown joins the readers.
                     emit errorOccurred(QStringLiteral("GVFG video playback stopped: %1").arg(QString::fromUtf8(gvfg_playback_strerror(playbackStatus))));
-                    stopRequested_.store(true, std::memory_order_release);
+                    requestStop();
                     QMetaObject::invokeMethod(this, [this] { stop(); }, Qt::QueuedConnection);
                 }
             }

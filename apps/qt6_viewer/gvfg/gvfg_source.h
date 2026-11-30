@@ -142,6 +142,7 @@ private:
     void readLoop();
     void audioReadLoop();
     void resetPlaybackTimeline();
+    void requestStop();
     void writeRecordingFrame(const gvfg_frame_t &frame);
 #ifdef QT6_VIEWER_ENABLE_GVFG_RECORDING
     void recordingLoop();
