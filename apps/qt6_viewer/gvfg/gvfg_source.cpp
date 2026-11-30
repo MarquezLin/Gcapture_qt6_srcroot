@@ -514,6 +514,8 @@ bool GvfgSource::start(void *previewHwnd, int deviceIndex,
     playbackConfig.audio_format = {audioFormat_.sample_rate, static_cast<uint16_t>(audioFormat_.channels),
                                   static_cast<uint16_t>(audioFormat_.bits_per_sample)};
     auto playbackStatus = gvfg_playback_set_sync_enabled(playback_, syncEnabled ? 1 : 0);
+    if (playbackStatus == GVFG_PLAYBACK_OK && audioEnabled)
+        playbackStatus = gvfg_playback_enable_audio_reconnect(playback_);
     if (playbackStatus == GVFG_PLAYBACK_OK)
         playbackStatus = gvfg_playback_start(playback_, &playbackConfig);
     if (playbackStatus != GVFG_PLAYBACK_OK)
@@ -641,8 +643,7 @@ void GvfgSource::audioReadLoop()
         }
 #endif
 
-        // Continue capture and the recording queue after monitoring fails.
-        if (monitoringFailed) continue;
+        // Keep sending fresh PCM while the helper retries the monitor output.
         gvfg_playback_status_t playbackStatus;
         {
             std::lock_guard<std::mutex> lock(playbackMutex_);
@@ -651,12 +652,18 @@ void GvfgSource::audioReadLoop()
         }
         if (playbackStatus == GVFG_PLAYBACK_EAUDIO)
         {
-            monitoringFailed = true;
-            emit audioPlaybackWarning(QStringLiteral(
-                "Audio monitoring has been disabled because its output failed. "
-                "Video capture and any active recording continue. Stop and start capture to retry audio.\n%1")
-                .arg(QString::fromUtf8(gvfg_playback_strerror(playbackStatus))));
+            if (!monitoringFailed)
+            {
+                monitoringFailed = true;
+                emit audioMonitoringChanged(false, QStringLiteral(
+                    "Audio output disconnected. Retrying the Windows default output."));
+            }
             continue;
+        }
+        if (playbackStatus == GVFG_PLAYBACK_OK && monitoringFailed)
+        {
+            monitoringFailed = false;
+            emit audioMonitoringChanged(true, QStringLiteral("Audio monitoring reconnected."));
         }
         if (playbackStatus != GVFG_PLAYBACK_OK)
         {
@@ -866,17 +873,13 @@ gvfg_preview_stats_t GvfgSource::previewStats() const
 
 void GvfgSource::readLoop()
 {
-    uint32_t buildExperimentFlags = 0;
-    if (handle_ && zeroCopyEnabled_ &&
-        gvfg_debug_get_channel_osd_experiment_flags(handle_, GVFG_CHANNEL_0, 0,
-                                                   &buildExperimentFlags) == GVFG_OK &&
-        (buildExperimentFlags & GVFG_DEBUG_OSD_EXPERIMENT_ENABLED))
-        emit eventOccurred(QStringLiteral("[OSD 實驗警告] 已啟用 driver zero-copy buffer 原地寫入。"
-            "頁面可寫不代表 DMA 安全，可能畫面損壞或程式崩潰；僅供本機測試，不可出貨。"));
 #ifdef QT6_VIEWER_ENABLE_DELIVERY_DIAGNOSTICS
-    struct DeliveryBatch
+    constexpr unsigned int deliveryWarmupFrames = 300;
+    constexpr unsigned int deliveryReportFrames = 10000;
+    struct DeliveryConditions
     {
         uint64_t epoch = (std::numeric_limits<uint64_t>::max)();
+        uint64_t signalGeneration = 0;
         int width = 0;
         int height = 0;
         int format = 0;
@@ -884,9 +887,10 @@ void GvfgSource::readLoop()
         int mode = 0; // 0=OFF, 1=applied, 2/3/4=requested but bypassed.
         uint32_t roiWidth = 0;
         uint32_t roiHeight = 0;
-        uint32_t experimentFlags = 0;
-        gvfg_debug_osd_page_check_t lastPageCheck{};
-        bool lastPageCheckValid = false;
+        unsigned int warmupRemaining = deliveryWarmupFrames;
+    };
+    struct DeliveryBatch
+    {
         unsigned int count = 0;
         unsigned int rebuilt = 0;
         double totalMs = 0;
@@ -897,6 +901,7 @@ void GvfgSource::readLoop()
         double stageTotal[GVFG_DEBUG_OSD_STAGE_COUNT]{};
         double stageMaximum[GVFG_DEBUG_OSD_STAGE_COUNT]{};
     };
+    DeliveryConditions deliveryConditions;
     DeliveryBatch deliveryBatch;
     static constexpr struct
     {
@@ -952,15 +957,6 @@ void GvfgSource::readLoop()
         const uint64_t receivedNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
         const uint64_t osdEpochAfter = osdDiagnosticEpoch_.load(std::memory_order_acquire);
-        uint32_t experimentFlags = 0;
-        const bool experimentFlagsValid = st == GVFG_OK &&
-            gvfg_debug_get_channel_osd_experiment_flags(handle_, GVFG_CHANNEL_0,
-                frame.frame_id, &experimentFlags) == GVFG_OK;
-        gvfg_debug_osd_page_check_t pageCheck{};
-        const bool pageCheckValid = experimentFlagsValid &&
-            (experimentFlags & GVFG_DEBUG_OSD_EXPERIMENT_REJECTED) &&
-            gvfg_debug_get_channel_osd_page_check(handle_, GVFG_CHANNEL_0,
-                frame.frame_id, &pageCheck) == GVFG_OK;
 #endif
         if (st == GVFG_OK)
         {
@@ -1088,14 +1084,14 @@ void GvfgSource::readLoop()
                 break;
             }
 #ifdef QT6_VIEWER_ENABLE_DELIVERY_DIAGNOSTICS
-            // Report non-overlapping batches of exactly 300 valid frames.
+            // Skip warmup frames, then report non-overlapping batches of valid frames.
             // Never mix settings, formats, or reads overlapping Apply/Clear.
             // Log after release via the existing queued signal, not disk I/O.
             if ((osdEpochBefore & 1u) != 0 || osdEpochBefore != osdEpochAfter ||
                 frame.timestamp_ns == 0 || receivedNs < frame.timestamp_ns ||
                 readTiming.acquisition_begin_ns == 0 || frame.timestamp_ns < readTiming.acquisition_begin_ns ||
-                osdTiming.frame_id != frame.frame_id || !experimentFlagsValid)
-                deliveryBatch = {};
+                osdTiming.frame_id != frame.frame_id)
+                deliveryConditions = {};
             else
             {
                 int mode = osdTiming.osd_applied ? 1 : 0;
@@ -1107,26 +1103,30 @@ void GvfgSource::readLoop()
                                               osdHeights[i] <= static_cast<uint32_t>(frame.height));
                     mode = !osdVisible ? 3 : !anyFits ? 2 : 4;
                 }
-                if (deliveryBatch.epoch != osdEpochAfter || deliveryBatch.mode != mode ||
-                    deliveryBatch.experimentFlags != experimentFlags ||
-                    deliveryBatch.width != frame.width || deliveryBatch.height != frame.height ||
-                    deliveryBatch.format != frame.pixel_format || deliveryBatch.stride != frame.row_stride_bytes ||
-                    deliveryBatch.roiWidth != osdTiming.roi_width || deliveryBatch.roiHeight != osdTiming.roi_height)
+                if (deliveryConditions.epoch != osdEpochAfter ||
+                    deliveryConditions.signalGeneration != signalGeneration || deliveryConditions.mode != mode ||
+                    deliveryConditions.width != frame.width || deliveryConditions.height != frame.height ||
+                    deliveryConditions.format != frame.pixel_format || deliveryConditions.stride != frame.row_stride_bytes ||
+                    deliveryConditions.roiWidth != osdTiming.roi_width || deliveryConditions.roiHeight != osdTiming.roi_height)
                 {
+                    deliveryConditions = {};
                     deliveryBatch = {};
-                    deliveryBatch.epoch = osdEpochAfter;
-                    deliveryBatch.mode = mode;
-                    deliveryBatch.experimentFlags = experimentFlags;
-                    deliveryBatch.width = frame.width;
-                    deliveryBatch.height = frame.height;
-                    deliveryBatch.format = frame.pixel_format;
-                    deliveryBatch.stride = frame.row_stride_bytes;
-                    deliveryBatch.roiWidth = osdTiming.roi_width;
-                    deliveryBatch.roiHeight = osdTiming.roi_height;
+                    deliveryConditions.epoch = osdEpochAfter;
+                    deliveryConditions.signalGeneration = signalGeneration;
+                    deliveryConditions.mode = mode;
+                    deliveryConditions.width = frame.width;
+                    deliveryConditions.height = frame.height;
+                    deliveryConditions.format = frame.pixel_format;
+                    deliveryConditions.stride = frame.row_stride_bytes;
+                    deliveryConditions.roiWidth = osdTiming.roi_width;
+                    deliveryConditions.roiHeight = osdTiming.roi_height;
+                }
+                if (deliveryConditions.warmupRemaining > 0)
+                {
+                    --deliveryConditions.warmupRemaining;
+                    continue;
                 }
                 const double acquisitionMs = static_cast<double>(frame.timestamp_ns - readTiming.acquisition_begin_ns) / 1e6;
-                deliveryBatch.lastPageCheck = pageCheck;
-                deliveryBatch.lastPageCheckValid = pageCheckValid;
                 const double deliveryMs = static_cast<double>(receivedNs - readTiming.acquisition_begin_ns) / 1e6;
                 deliveryBatch.totalMs += deliveryMs;
                 deliveryBatch.maximumMs = (std::max)(deliveryBatch.maximumMs, deliveryMs);
@@ -1143,60 +1143,13 @@ void GvfgSource::readLoop()
                     deliveryBatch.stageTotal[stage] += osdTiming.stage_ms[stage];
                     deliveryBatch.stageMaximum[stage] = (std::max)(deliveryBatch.stageMaximum[stage], osdTiming.stage_ms[stage]);
                 }
-                if (++deliveryBatch.count == 300)
+                if (++deliveryBatch.count == deliveryReportFrames)
                 {
                     const char *modeName = mode == 0 ? "OFF" : mode == 1 ? "ON"
                         : mode == 2 ? "ON，但文字太大，未疊字"
                         : mode == 3 ? "ON，但文字全為空白，未疊字" : "ON，但未疊字";
-                    QString report = QStringLiteral("[OSD %1] 300 張耗時，單位 ms（平均 / 最大）")
-                        .arg(QString::fromUtf8(modeName));
-                    if (experimentFlags & GVFG_DEBUG_OSD_EXPERIMENT_USED)
-                        report += QStringLiteral("\n  實驗模式：直接寫回 driver buffer，省略完整畫面複製；未保證 DMA 安全。");
-                    else if (experimentFlags & GVFG_DEBUG_OSD_EXPERIMENT_REJECTED)
-                    {
-                        report += QStringLiteral("\n  實驗模式：記憶體頁面檢查未通過，已退回獨立輸出並複製完整畫面。");
-                        if (deliveryBatch.lastPageCheckValid)
-                        {
-                            const auto &check = deliveryBatch.lastPageCheck;
-                            const char *protection = "其他或未知屬性";
-                            switch (check.protect & 0xffu)
-                            {
-                            case 0x01: protection = "PAGE_NOACCESS"; break;
-                            case 0x02: protection = "PAGE_READONLY"; break;
-                            case 0x04: protection = "PAGE_READWRITE"; break;
-                            case 0x08: protection = "PAGE_WRITECOPY"; break;
-                            case 0x10: protection = "PAGE_EXECUTE"; break;
-                            case 0x20: protection = "PAGE_EXECUTE_READ"; break;
-                            case 0x40: protection = "PAGE_EXECUTE_READWRITE"; break;
-                            case 0x80: protection = "PAGE_EXECUTE_WRITECOPY"; break;
-                            default: break;
-                            }
-                            const char *reason = "未知原因";
-                            switch (check.reason)
-                            {
-                            case GVFG_DEBUG_OSD_PAGE_NO_POINTER: reason = "未取得可寫指標"; break;
-                            case GVFG_DEBUG_OSD_PAGE_INVALID_RANGE: reason = "寫入範圍無效或位址溢位"; break;
-                            case GVFG_DEBUG_OSD_PAGE_QUERY_FAILED: reason = "VirtualQuery 查詢失敗或回傳長度不符"; break;
-                            case GVFG_DEBUG_OSD_PAGE_NOT_COMMITTED: reason = "頁面不是 MEM_COMMIT"; break;
-                            case GVFG_DEBUG_OSD_PAGE_GUARD_OR_NOACCESS: reason = "頁面含 GUARD 或 NOACCESS"; break;
-                            case GVFG_DEBUG_OSD_PAGE_NOT_READWRITE: reason = "頁面基本保護屬性不是 PAGE_READWRITE"; break;
-                            case GVFG_DEBUG_OSD_PAGE_INVALID_REGION: reason = "查詢區域無效或位址溢位"; break;
-                            default: break;
-                            }
-                            report += QStringLiteral("\n  拒絕原因（本組最後一張，其他張可能不同）：%1；reason=%2"
-                                "，Protect=0x%3，State=0x%4，Type=0x%5，Win32Error=%6，QueryBytes=%7")
-                                .arg(QString::fromUtf8(reason)).arg(check.reason)
-                                .arg(check.protect, 0, 16).arg(check.state, 0, 16).arg(check.type, 0, 16)
-                                .arg(check.win32_error).arg(check.query_bytes);
-                            report += QStringLiteral("\n  Protect 基本屬性：%1；Win32Error 只在原生查詢失敗時有意義，"
-                                "0 不代表頁面可寫。")
-                                .arg(QString::fromUtf8(protection));
-                        }
-                        else
-                            report += QStringLiteral("\n  拒絕細節查詢失敗，無法判斷頁面屬性。");
-                    }
-                    else if (zeroCopyEnabled_ && (experimentFlags & GVFG_DEBUG_OSD_EXPERIMENT_ENABLED))
-                        report += QStringLiteral("\n  實驗開關已啟用，但這組 frame 未進行 driver buffer 原地疊字。");
+                    QString report = QStringLiteral("[OSD %1] %2 張耗時，單位 ms（平均 / 最大，已排除前 %3 張暖機畫面）")
+                        .arg(QString::fromUtf8(modeName)).arg(deliveryReportFrames).arg(deliveryWarmupFrames);
                     const double preparationTotal = deliveryBatch.stageTotal[GVFG_DEBUG_OSD_LOCK_WAIT] +
                         deliveryBatch.stageTotal[GVFG_DEBUG_OSD_SURFACE] + deliveryBatch.stageTotal[GVFG_DEBUG_OSD_PREPARE];
                     report += QStringLiteral("\n  1. 取得原始畫面（含必要的複製）：%1 / %2")
@@ -1230,7 +1183,7 @@ void GvfgSource::readLoop()
         if (st == GVFG_ETIMEOUT)
         {
 #ifdef QT6_VIEWER_ENABLE_DELIVERY_DIAGNOSTICS
-            deliveryBatch = {};
+            deliveryConditions = {};
 #endif
             continue;
         }

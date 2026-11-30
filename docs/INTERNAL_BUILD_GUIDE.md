@@ -97,7 +97,7 @@ Customer 與 Internal 使用同一顆、包含診斷 exports 的 `gvfg.dll`；�
 ### 第一步：先建置 Standalone
 
 ```bat
-cd C:\Users\mark\Desktop\GcaptureSDK\GVFG_SDK\GVFG_Standalone\GVFG_SDK
+cd /d E:\Projects\CaptureCard\GVFG_Standalone\GVFG_SDK
 
 cmake -S . -B build_release -G Ninja -DCMAKE_BUILD_TYPE=Release
 
@@ -107,13 +107,13 @@ cmake --build build_release --target gvfg gvfg_playback
 ### 第二步：configure srcroot
 
 ```bat
-cd C:\Users\mark\Desktop\GcaptureSDK\GVFG_SDK\srcroot
+cd /d E:\Projects\CaptureCard\srcroot
 
 cmake -S . -B build_release -G Ninja ^
   -DCMAKE_BUILD_TYPE=Release ^
   -DCMAKE_PREFIX_PATH=C:\Qt\6.10.2\msvc2022_64 ^
-  -DGVFG_STANDALONE_ROOT=C:\Users\mark\Desktop\GcaptureSDK\GVFG_SDK\GVFG_Standalone\GVFG_SDK ^
-  -DGVFG_STANDALONE_BUILD_DIR=C:\Users\mark\Desktop\GcaptureSDK\GVFG_SDK\GVFG_Standalone\GVFG_SDK\build_release
+  -DGVFG_STANDALONE_ROOT=..\GVFG_Standalone\GVFG_SDK ^
+  -DGVFG_STANDALONE_BUILD_DIR=..\GVFG_Standalone\GVFG_SDK\build_release
 ```
 
 ### 第三步：建置 viewer

@@ -7,7 +7,7 @@
 #include <QString>
 #include <QStringList>
 
-#include <gvfg_capture.h>
+#include <gvfg_osd.h>
 #include <gvfg_playback.h>
 #include "backend/capture_source.h"
 
@@ -113,7 +113,7 @@ signals:
     void frameReady(const QImage &image);
     void eventOccurred(const QString &message);
     void errorOccurred(const QString &message);
-    void audioPlaybackWarning(const QString &message);
+    void audioMonitoringChanged(bool connected, const QString &message);
     void signalStatusChanged(bool connected);
     void osdFrameSizeChanged();
 

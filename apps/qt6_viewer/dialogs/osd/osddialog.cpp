@@ -20,6 +20,13 @@
 #include <QVBoxLayout>
 #include <limits>
 
+namespace {
+constexpr int defaultFrameWidth = 1920;
+constexpr int defaultFrameHeight = 1080;
+constexpr int maximumCustomExportDimension = 8192;
+enum ExportSizeMode { FitText, MatchVideo, Custom };
+}
+
 OsdDialog::OsdDialog(GvfgSource *source, QWidget *parent)
     : QDialog(parent), source_(source)
 {
@@ -29,7 +36,7 @@ OsdDialog::OsdDialog(GvfgSource *source, QWidget *parent)
     auto *layout = new QVBoxLayout(this);
     auto *refresh = new QPushButton(tr("Refresh installed fonts"), this);
     layout->addWidget(refresh);
-    connect(refresh, &QPushButton::clicked, this, &OsdDialog::refreshFonts);
+    connect(refresh, &QPushButton::clicked, this, [this]() { refreshFonts(); });
     auto *tabs = new QTabWidget(this);
     layout->addWidget(tabs);
     for (uint32_t i = 0; i < controls_.size(); ++i)
@@ -48,8 +55,8 @@ OsdDialog::OsdDialog(GvfgSource *source, QWidget *parent)
         c.y = new QSpinBox(page);
         for (auto *position : {c.x, c.y})
             position->setRange(0, (std::numeric_limits<int>::max)());
-        c.x->setValue(i == 1 ? (std::numeric_limits<int>::max)() : 32);
-        c.y->setValue(i == 1 ? (std::numeric_limits<int>::max)() : 32);
+        c.x->setValue(i == 1 ? 0 : 32);
+        c.y->setValue(i == 1 ? 0 : 32);
         c.fontSize = new QSpinBox(page);
         c.fontSize->setRange(1, 512);
         c.fontSize->setValue(48);
@@ -84,12 +91,18 @@ OsdDialog::OsdDialog(GvfgSource *source, QWidget *parent)
         connect(c.text, &QLineEdit::textChanged, this, [this, i]() { updatePlacement(i); });
         connect(c.font, &QComboBox::currentTextChanged, this, [this, i]() { updatePlacement(i); });
         connect(c.fontSize, &QSpinBox::valueChanged, this, [this, i]() { updatePlacement(i); });
+        connect(c.text, &QLineEdit::textChanged, this, &OsdDialog::updateCustomExportLimits);
+        connect(c.font, &QComboBox::currentTextChanged, this, &OsdDialog::updateCustomExportLimits);
+        connect(c.fontSize, &QSpinBox::valueChanged, this, &OsdDialog::updateCustomExportLimits);
+        connect(c.x, &QSpinBox::valueChanged, this, &OsdDialog::updateCustomExportLimits);
+        connect(c.y, &QSpinBox::valueChanged, this, &OsdDialog::updateCustomExportLimits);
     }
     auto *sizeRow = new QHBoxLayout;
     sizeRow->addWidget(new QLabel(tr("Export size"), this));
     exportSizeMode_ = new QComboBox(this);
-    exportSizeMode_->addItem(tr("Match Video"), false);
-    exportSizeMode_->addItem(tr("Custom"), true);
+    exportSizeMode_->addItem(tr("Fit Text"), FitText);
+    exportSizeMode_->addItem(tr("Match Video"), MatchVideo);
+    exportSizeMode_->addItem(tr("Custom"), Custom);
     sizeRow->addWidget(exportSizeMode_);
     exportWidth_ = new QSpinBox(this);
     exportHeight_ = new QSpinBox(this);
@@ -97,20 +110,21 @@ OsdDialog::OsdDialog(GvfgSource *source, QWidget *parent)
     exportHeight_->setAccessibleName(tr("Export height"));
     for (auto *dimension : {exportWidth_, exportHeight_})
     {
-        dimension->setRange(1, 8192);
+        dimension->setRange(1, maximumCustomExportDimension);
         dimension->setSuffix(tr(" px"));
         dimension->setEnabled(false);
     }
-    exportWidth_->setValue(1920);
-    exportHeight_->setValue(1080);
+    exportWidth_->setValue(defaultFrameWidth);
+    exportHeight_->setValue(defaultFrameHeight);
     sizeRow->addWidget(exportWidth_);
     sizeRow->addWidget(new QLabel(QStringLiteral("×"), this));
     sizeRow->addWidget(exportHeight_);
     layout->addLayout(sizeRow);
     connect(exportSizeMode_, &QComboBox::currentIndexChanged, this, [this]() {
-        const bool custom = exportSizeMode_->currentData().toBool();
+        const bool custom = exportSizeMode_->currentData().toInt() == Custom;
         exportWidth_->setEnabled(custom);
         exportHeight_->setEnabled(custom);
+        updateCustomExportLimits();
     });
     auto *exportRow = new QHBoxLayout;
     exportSlots_ = new QComboBox(this);
@@ -118,8 +132,9 @@ OsdDialog::OsdDialog(GvfgSource *source, QWidget *parent)
     exportSlots_->addItem(tr("OSD 1 only"), 1);
     exportSlots_->addItem(tr("OSD 2 only"), 2);
     exportSlots_->setAccessibleName(tr("OSDs to export"));
+    connect(exportSlots_, &QComboBox::currentIndexChanged, this, &OsdDialog::updateCustomExportLimits);
     exportRow->addWidget(exportSlots_);
-    auto *exportBitmap = new QPushButton(tr("Export full-frame checkerboard BMP..."), this);
+    auto *exportBitmap = new QPushButton(tr("Export checkerboard BMP..."), this);
     exportBitmap->setToolTip(tr("Export the selected tabs' current settings. Blank text is omitted."));
     exportRow->addWidget(exportBitmap, 1);
     layout->addLayout(exportRow);
@@ -141,10 +156,10 @@ OsdDialog::OsdDialog(GvfgSource *source, QWidget *parent)
         });
     }
     setMinimumWidth(500);
-    refreshFonts();
+    refreshFonts(true);
 }
 
-void OsdDialog::refreshFonts()
+void OsdDialog::refreshFonts(bool initializePositions)
 {
     gvfg_osd_font_list_t fonts{};
     const auto status = gvfg_get_osd_fonts(&fonts);
@@ -164,8 +179,9 @@ void OsdDialog::refreshFonts()
             c.status->setText(tr("Unable to load fonts: %1").arg(QString::fromUtf8(gvfg_strerror(status))));
         else if (!previous.isEmpty() && previousIndex < 0)
             c.status->setText(tr("The previous font is unavailable. A replacement was selected; apply to update this OSD."));
-        updatePlacement(i);
+        updatePlacement(i, initializePositions && i == 1);
     }
+    updateCustomExportLimits();
 }
 
 void OsdDialog::chooseColor(uint32_t index)
@@ -203,17 +219,71 @@ void OsdDialog::apply(uint32_t index)
         c.status->setText(tr("OSD is saved and shown; it will also be applied on the next Start."));
 }
 
-QSize OsdDialog::exportSize() const
+QSize OsdDialog::exportSize(QPoint *origin) const
 {
-    if (exportSizeMode_->currentData().toBool())
+    const int mode = exportSizeMode_->currentData().toInt();
+    if (mode == FitText)
+        return minimumExportSize(origin);
+    if (mode == Custom)
         return QSize(exportWidth_->value(), exportHeight_->value());
     const auto signal = source_ ? source_->signalStatus() : gvfg_signal_status_t{};
     return signal.connected ? QSize(signal.width, signal.height) : QSize();
 }
 
+QSize OsdDialog::minimumExportSize(QPoint *origin) const
+{
+    const unsigned mask = exportSlots_->currentData().toUInt();
+    unsigned active = 0;
+    for (size_t i = 0; i < controls_.size(); ++i)
+        if ((mask & (1u << i)) && !controls_[i].text->text().isEmpty())
+            active |= 1u << i;
+
+    const bool preservePositions = active == 3;
+    if (origin && active)
+    {
+        const auto &first = controls_[(active & 1u) ? 0 : 1];
+        *origin = QPoint(first.x->value(), first.y->value());
+        if (preservePositions)
+            *origin = QPoint(qMin(origin->x(), controls_[1].x->value()),
+                             qMin(origin->y(), controls_[1].y->value()));
+    }
+    QSize minimum(1, 1);
+    for (size_t i = 0; i < controls_.size(); ++i)
+    {
+        if (!(active & (1u << i))) continue;
+        const auto &c = controls_[i];
+        const QByteArray text = c.text->text().toLatin1();
+        const QByteArray font = c.font->currentText().toUtf8();
+        gvfg_channel_osd_config_t config{};
+        config.text = text.constData();
+        config.font_family = font.constData();
+        config.font_size_px = static_cast<uint32_t>(c.fontSize->value());
+        uint32_t width = 0, height = 0;
+        if (gvfg_measure_osd_text(&config, &width, &height) != GVFG_OK)
+            return {};
+
+        const qint64 right = static_cast<qint64>(width) + (preservePositions ? c.x->value() : 0)
+                            - (origin && preservePositions ? origin->x() : 0);
+        const qint64 bottom = static_cast<qint64>(height) + (preservePositions ? c.y->value() : 0)
+                             - (origin && preservePositions ? origin->y() : 0);
+        // Keep out-of-range bounds distinguishable without overflowing QSize.
+        minimum.setWidth(qMax(minimum.width(), static_cast<int>(qMin<qint64>(right, maximumCustomExportDimension + 1))));
+        minimum.setHeight(qMax(minimum.height(), static_cast<int>(qMin<qint64>(bottom, maximumCustomExportDimension + 1))));
+    }
+    return minimum;
+}
+
+void OsdDialog::updateCustomExportLimits()
+{
+    if (!exportSlots_ || exportSizeMode_->currentData().toInt() != Custom) return;
+    const QSize minimum = minimumExportSize();
+    exportWidth_->setMinimum(qBound(1, minimum.width(), maximumCustomExportDimension));
+    exportHeight_->setMinimum(qBound(1, minimum.height(), maximumCustomExportDimension));
+}
+
 void OsdDialog::exportBmp()
 {
-    if (exportSize().isEmpty())
+    if (exportSizeMode_->currentData().toInt() == MatchVideo && exportSize().isEmpty())
     {
         exportStatus_->setText(tr("Video size is unknown. Select Custom to enter a size without starting capture."));
         return;
@@ -221,16 +291,41 @@ void OsdDialog::exportBmp()
     // Pick a path before rendering: a nested dialog event loop must not borrow
     // an SDK snapshot that another render on the GUI thread could invalidate.
     QString path = QFileDialog::getSaveFileName(this, tr("Export OSD checkerboard preview"),
-        QStringLiteral("osd_full_frame.bmp"), tr("Bitmap (*.bmp)"));
+        exportSizeMode_->currentData().toInt() == FitText ? QStringLiteral("osd.bmp")
+                                                         : QStringLiteral("osd_full_frame.bmp"),
+        tr("Bitmap (*.bmp)"));
     if (path.isEmpty()) return;
     if (!path.endsWith(QStringLiteral(".bmp"), Qt::CaseInsensitive)) path += QStringLiteral(".bmp");
 
     // Read the resolution again after the save dialog's event loop.
-    const QSize size = exportSize();
+    const int mode = exportSizeMode_->currentData().toInt();
+    QPoint origin;
+    const QSize size = exportSize(&origin);
     if (size.isEmpty())
     {
-        exportStatus_->setText(tr("Video size is unknown. Select Custom to enter a size without starting capture."));
+        exportStatus_->setText(mode == FitText ? tr("Unable to measure OSD text.")
+            : tr("Video size is unknown. Select Custom to enter a size without starting capture."));
         return;
+    }
+    if (mode == FitText &&
+        (size.width() > maximumCustomExportDimension || size.height() > maximumCustomExportDimension))
+    {
+        exportStatus_->setText(tr("The selected OSDs exceed the 8192 px export limit. Reduce the text size or move the OSDs closer together."));
+        return;
+    }
+    if (mode == Custom)
+    {
+        const QSize minimum = minimumExportSize();
+        if (minimum.isEmpty())
+        {
+            exportStatus_->setText(tr("Unable to measure OSD text."));
+            return;
+        }
+        if (size.width() < minimum.width() || size.height() < minimum.height())
+        {
+            exportStatus_->setText(tr("The selected OSDs do not fit within the custom export size. Reduce the text size or adjust the OSD positions."));
+            return;
+        }
     }
     std::array<QByteArray, GVFG_OSD_SLOT_COUNT> texts, fonts;
     std::array<gvfg_channel_osd_config_t, GVFG_OSD_SLOT_COUNT> configs{};
@@ -247,8 +342,8 @@ void OsdDialog::exportBmp()
         config.font_family = fonts[i].constData();
         config.font_size_px = static_cast<uint32_t>(c.fontSize->value());
         config.color_rgb = c.colorRgb;
-        config.x = c.x->value();
-        config.y = c.y->value();
+        config.x = c.x->value() - origin.x();
+        config.y = c.y->value() - origin.y();
     }
     gvfg_osd_bitmap_t bitmap{};
     const auto result = gvfg_render_osd_frame_bgra(
@@ -321,7 +416,7 @@ void OsdDialog::setVisible(uint32_t index, bool visible)
                                                : tr("OSD is hidden. Settings and cached glyphs are retained."));
 }
 
-bool OsdDialog::updatePlacement(uint32_t index)
+bool OsdDialog::updatePlacement(uint32_t index, bool initializeBottomRight)
 {
     auto &c = controls_[index];
     if (!source_)
@@ -339,6 +434,12 @@ bool OsdDialog::updatePlacement(uint32_t index)
         c.bounds->setText(error.isEmpty() ? tr("Unable to measure OSD text.") : error);
         c.apply->setEnabled(false);
         return false;
+    }
+
+    if (initializeBottomRight)
+    {
+        c.x->setValue(qMax(0, defaultFrameWidth - placement.textSize.width()));
+        c.y->setValue(qMax(0, defaultFrameHeight - placement.textSize.height()));
     }
 
     const QString textSize = tr("Text: %1 x %2 px.")

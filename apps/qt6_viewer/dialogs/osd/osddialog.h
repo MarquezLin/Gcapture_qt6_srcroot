@@ -3,7 +3,7 @@
 #include <QDialog>
 #include <array>
 #include <cstdint>
-#include <gvfg_capture.h>
+#include <gvfg_osd.h>
 
 class GvfgSource;
 class QLabel;
@@ -27,15 +27,17 @@ private:
         QLabel *bounds = nullptr, *status = nullptr;
         uint32_t colorRgb = 0xffffffu;
     };
-    void refreshFonts();
+    void refreshFonts(bool initializePositions = false);
     void chooseColor(uint32_t index);
     void apply(uint32_t index);
     void exportBmp();
-    QSize exportSize() const;
+    QSize exportSize(QPoint *origin = nullptr) const;
+    QSize minimumExportSize(QPoint *origin = nullptr) const;
+    void updateCustomExportLimits();
     void clear(uint32_t index);
     void setVisible(uint32_t index, bool visible);
     void updateColorButton(uint32_t index);
-    bool updatePlacement(uint32_t index);
+    bool updatePlacement(uint32_t index, bool initializeBottomRight = false);
     GvfgSource *source_ = nullptr;
     QLabel *exportStatus_ = nullptr;
     QComboBox *exportSlots_ = nullptr;

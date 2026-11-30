@@ -484,13 +484,13 @@ QPushButton#btnStop:pressed {
            <item row="7" column="1">
             <widget class="QCheckBox" name="checkGvfgAvSync">
              <property name="toolTip">
-              <string>Synchronize GVFG preview video and monitored audio. May add playback delay. Uncheck to play them independently. Choose before Start; recording is unaffected.</string>
+              <string>Check before Start to synchronize GVFG preview video and monitored audio. May add playback delay. The setting affects preview only.</string>
              </property>
              <property name="text">
               <string>A/V sync</string>
              </property>
              <property name="checked">
-              <bool>true</bool>
+              <bool>false</bool>
              </property>
             </widget>
            </item>

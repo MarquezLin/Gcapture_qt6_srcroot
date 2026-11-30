@@ -102,6 +102,7 @@ MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent), ui(new Ui::MainWindow), directShow_(std::make_unique<DirectShowSource>())
 {
     ui->setupUi(this);
+    ui->checkGvfgAvSync->setChecked(false);
     setMinimumSize(1100, 720);
     QSize initialSize(1440, 900);
     if (const QScreen *screen = QGuiApplication::primaryScreen())
@@ -133,15 +134,12 @@ MainWindow::MainWindow(QWidget *parent)
     connect(gvfg_, &GvfgSource::frameReady, this, &MainWindow::sigFrame, Qt::QueuedConnection);
     connect(gvfg_, &GvfgSource::eventOccurred, this, [](const QString &message)
             { MainWindow::postLog(QStringLiteral("[GVFG] %1").arg(message)); }, Qt::QueuedConnection);
-    connect(gvfg_, &GvfgSource::audioPlaybackWarning, this, [this](const QString &message)
+    connect(gvfg_, &GvfgSource::audioMonitoringChanged, this, [this](bool connected, const QString &message)
             {
-                MainWindow::postLog(QStringLiteral("[GVFG] %1").arg(message), true);
-                setAudioMonitoringStatus(QStringLiteral("Playback disabled"), message);
-                auto *warning = new QMessageBox(QMessageBox::Warning, QStringLiteral("Audio monitoring"),
-                    message, QMessageBox::Ok, this);
-                warning->setAttribute(Qt::WA_DeleteOnClose);
-                warning->setModal(false);
-                warning->show();
+                MainWindow::postLog(QStringLiteral("[GVFG] %1").arg(message), !connected);
+                if (gvfg_ && gvfg_->isRunning())
+                    setAudioMonitoringStatus(connected ? QStringLiteral("Playback active")
+                                                       : QStringLiteral("Reconnecting"), message);
             }, Qt::QueuedConnection);
     connect(gvfg_, &GvfgSource::errorOccurred, this, [this](const QString &message)
             {

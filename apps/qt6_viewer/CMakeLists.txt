@@ -129,7 +129,7 @@ target_include_directories(qt6_viewer PRIVATE
 )
 
 if (WIN32)
-  target_link_libraries(qt6_viewer PRIVATE gvfg)
+  target_link_libraries(qt6_viewer PRIVATE gvfg gvfg_osd)
   if (TARGET gvfg_playback)
     target_link_libraries(qt6_viewer PRIVATE gvfg_playback)
   endif()
@@ -190,6 +190,12 @@ if (WIN32)
   add_custom_command(TARGET qt6_viewer POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
       $<TARGET_FILE:gvfg>
+      $<TARGET_FILE_DIR:qt6_viewer>
+  )
+  set_property(TARGET qt6_viewer APPEND PROPERTY LINK_DEPENDS $<TARGET_FILE:gvfg_osd>)
+  add_custom_command(TARGET qt6_viewer POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      $<TARGET_FILE:gvfg_osd>
       $<TARGET_FILE_DIR:qt6_viewer>
   )
   if (TARGET gvfg_playback)
@@ -259,7 +265,7 @@ if (WIN32 AND GVFG_VIEWER_ENABLE_CONSOLE)
 endif()
 
 option(GVFG_VIEWER_ENABLE_DELIVERY_DIAGNOSTICS
-  "Log per-300-frame OSD delivery timing reports" OFF)
+  "Log OSD delivery timing reports after warmup" ON)
 if (WIN32 AND GVFG_VIEWER_ENABLE_DELIVERY_DIAGNOSTICS)
   target_compile_definitions(qt6_viewer PRIVATE QT6_VIEWER_ENABLE_DELIVERY_DIAGNOSTICS)
 endif()

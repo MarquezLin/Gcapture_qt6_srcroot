@@ -61,6 +61,8 @@ if (WIN32)
   if (_gvfg_build_dir AND
       (NOT EXISTS "${_gvfg_build_dir}/bin/gvfg.dll" OR
        NOT EXISTS "${_gvfg_build_dir}/lib/gvfg.lib" OR
+       NOT EXISTS "${_gvfg_build_dir}/bin/gvfg_osd.dll" OR
+       NOT EXISTS "${_gvfg_build_dir}/lib/gvfg_osd.lib" OR
        NOT EXISTS "${_gvfg_build_dir}/bin/gvfg_playback.dll" OR
        NOT EXISTS "${_gvfg_build_dir}/lib/gvfg_playback.lib"))
     file(GLOB _gvfg_build_candidates LIST_DIRECTORIES true "${_gvfg_build_dir}/*")
@@ -88,6 +90,8 @@ if (WIN32)
           _candidate_name MATCHES "${_gvfg_preferred_suffix}$" AND
           EXISTS "${_candidate}/bin/gvfg.dll" AND
           EXISTS "${_candidate}/lib/gvfg.lib" AND
+          EXISTS "${_candidate}/bin/gvfg_osd.dll" AND
+          EXISTS "${_candidate}/lib/gvfg_osd.lib" AND
           EXISTS "${_candidate}/bin/gvfg_playback.dll" AND
           EXISTS "${_candidate}/lib/gvfg_playback.lib")
         set(_gvfg_build_dir "${_candidate}")
@@ -98,10 +102,14 @@ if (WIN32)
     foreach(_candidate IN LISTS _gvfg_build_candidates)
       if ((NOT EXISTS "${_gvfg_build_dir}/bin/gvfg.dll" OR
            NOT EXISTS "${_gvfg_build_dir}/lib/gvfg.lib" OR
+           NOT EXISTS "${_gvfg_build_dir}/bin/gvfg_osd.dll" OR
+           NOT EXISTS "${_gvfg_build_dir}/lib/gvfg_osd.lib" OR
            NOT EXISTS "${_gvfg_build_dir}/bin/gvfg_playback.dll" OR
            NOT EXISTS "${_gvfg_build_dir}/lib/gvfg_playback.lib") AND
           EXISTS "${_candidate}/bin/gvfg.dll" AND
           EXISTS "${_candidate}/lib/gvfg.lib" AND
+          EXISTS "${_candidate}/bin/gvfg_osd.dll" AND
+          EXISTS "${_candidate}/lib/gvfg_osd.lib" AND
           EXISTS "${_candidate}/bin/gvfg_playback.dll" AND
           EXISTS "${_candidate}/lib/gvfg_playback.lib")
         set(_gvfg_build_dir "${_candidate}")
@@ -131,6 +139,16 @@ if (WIN32)
     IMPORTED_LOCATION "${_gvfg_build_dir}/bin/gvfg_playback.dll"
     IMPORTED_IMPLIB "${_gvfg_build_dir}/lib/gvfg_playback.lib"
     INTERFACE_INCLUDE_DIRECTORIES "${GVFG_STANDALONE_ROOT}/helpers/gvfg_playback/include"
+  )
+
+  if (NOT EXISTS "${_gvfg_build_dir}/bin/gvfg_osd.dll" OR NOT EXISTS "${_gvfg_build_dir}/lib/gvfg_osd.lib")
+    message(FATAL_ERROR "GVFG_STANDALONE_BUILD_DIR must contain bin/gvfg_osd.dll and lib/gvfg_osd.lib: ${_gvfg_build_dir}")
+  endif()
+  add_library(gvfg_osd SHARED IMPORTED GLOBAL)
+  set_target_properties(gvfg_osd PROPERTIES
+    IMPORTED_LOCATION "${_gvfg_build_dir}/bin/gvfg_osd.dll"
+    IMPORTED_IMPLIB "${_gvfg_build_dir}/lib/gvfg_osd.lib"
+    INTERFACE_INCLUDE_DIRECTORIES "${GVFG_STANDALONE_ROOT}/helpers/gvfg_osd/include"
   )
 
   message(STATUS "Using external GVFG SDK: ${_gvfg_build_dir}")

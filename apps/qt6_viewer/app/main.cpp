@@ -9,6 +9,12 @@
 #include <QEvent>
 #include <QPalette>
 #include <QWidget>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -21,6 +27,90 @@
 // ---- App-wide log file (works in release .exe on other machines) ----
 static QFile g_logFile;
 static QMutex g_logMutex;
+
+#ifdef _WIN32
+class ConsoleLogWriter
+{
+    struct Entry
+    {
+        HANDLE output;
+        QByteArray bytes;
+    };
+
+    struct State
+    {
+        std::mutex mutex;
+        std::condition_variable ready;
+        std::condition_variable finished;
+        std::deque<Entry> queue;
+        qsizetype queuedBytes = 0;
+        bool stopping = false;
+        bool exited = false;
+    };
+
+public:
+    ConsoleLogWriter() : worker_([state = state_] {
+        std::unique_lock lock(state->mutex);
+        for (;;)
+        {
+            state->ready.wait(lock, [&] { return state->stopping || !state->queue.empty(); });
+            if (state->queue.empty())
+                break;
+
+            Entry entry = std::move(state->queue.front());
+            state->queue.pop_front();
+            state->queuedBytes -= entry.bytes.size();
+            lock.unlock();
+            // Use the Windows handle directly so a blocked write holds no CRT stream lock.
+            DWORD written = 0;
+            WriteFile(entry.output, entry.bytes.constData(),
+                      static_cast<DWORD>(entry.bytes.size()), &written, nullptr);
+            lock.lock();
+        }
+        state->exited = true;
+        state->finished.notify_one();
+    }) {}
+
+    ~ConsoleLogWriter()
+    {
+        std::unique_lock lock(state_->mutex);
+        state_->stopping = true;
+        state_->ready.notify_one();
+        if (state_->finished.wait_for(lock, std::chrono::milliseconds(200), [&] { return state_->exited; }))
+        {
+            lock.unlock();
+            worker_.join();
+        }
+        else
+        {
+            // A blocked standard handle must also leave application shutdown responsive.
+            state_->queue.clear();
+            worker_.detach();
+        }
+    }
+
+    void enqueue(DWORD stream, QByteArray bytes)
+    {
+        const HANDLE output = GetStdHandle(stream);
+        if (!output || output == INVALID_HANDLE_VALUE)
+            return;
+
+        constexpr qsizetype queueLimit = 256 * 1024;
+        std::lock_guard lock(state_->mutex);
+        if (bytes.size() > queueLimit - state_->queuedBytes)
+            return;
+        state_->queuedBytes += bytes.size();
+        state_->queue.push_back({output, std::move(bytes)});
+        state_->ready.notify_one();
+    }
+
+private:
+    std::shared_ptr<State> state_ = std::make_shared<State>();
+    std::thread worker_;
+};
+
+static ConsoleLogWriter *g_consoleLogWriter = nullptr;
+#endif
 
 class DarkWindowTitleBarFilter final : public QObject
 {
@@ -85,9 +175,16 @@ static void messageHandler(QtMsgType type, const QMessageLogContext &ctx, const 
         g_logFile.flush();
     }
 
-    fprintf((type == QtWarningMsg || type == QtCriticalMsg || type == QtFatalMsg) ? stderr : stdout,
-            "%s", line.toLocal8Bit().constData());
-    fflush((type == QtWarningMsg || type == QtCriticalMsg || type == QtFatalMsg) ? stderr : stdout);
+    const bool error = type == QtWarningMsg || type == QtCriticalMsg || type == QtFatalMsg;
+#ifdef _WIN32
+    if (g_consoleLogWriter)
+        g_consoleLogWriter->enqueue(error ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE,
+                                    line.toLocal8Bit().replace("\n", "\r\n"));
+#else
+    FILE *stream = error ? stderr : stdout;
+    fprintf(stream, "%s", line.toLocal8Bit().constData());
+    fflush(stream);
+#endif
 }
 
 static QString initAppLogFile(QApplication &app)
@@ -140,9 +237,23 @@ int main(int argc, char *argv[])
 
     // Create an always-on log file so the packaged .exe can be debugged on other PCs.
     initAppLogFile(a);
-    qInstallMessageHandler(messageHandler);
-
-    MainWindow w;
-    w.show();
-    return a.exec();
+#ifdef _WIN32
+    ConsoleLogWriter consoleLogWriter;
+    g_consoleLogWriter = &consoleLogWriter;
+#endif
+    const auto previousHandler = qInstallMessageHandler(messageHandler);
+    int result;
+    {
+        MainWindow w;
+        w.show();
+        result = a.exec();
+    }
+    qInstallMessageHandler(previousHandler);
+#ifdef _WIN32
+    {
+        QMutexLocker locker(&g_logMutex);
+        g_consoleLogWriter = nullptr;
+    }
+#endif
+    return result;
 }

@@ -210,16 +210,3 @@ If the direct `GVFG_STANDALONE_BUILD_DIR` does not contain the required files, C
 - FFmpeg runtime DLLs when present
 
 Then it runs `windeployqt` and creates a release zip.
-
-## OSD zero-copy 原地寫入實驗（預設關閉）
-
-此開關在 standalone SDK 的 CMake：`GVFG_EXPERIMENTAL_ZERO_COPY_OSD_INPLACE=ON`。
-先重建 SDK 的 `gvfg.dll` 與 import library，再重建使用同一套 SDK 的 viewer；
-不是只開 viewer 的 console 選項。啟動 zero-copy 並套用 OSD 後，console 的
-300 張診斷會標示「直接寫回 driver buffer」或「頁面檢查未通過，退回獨立輸出」。
-前者應不再有額外完整畫面複製，但仍有 GPU 上傳、等待、讀回與 CPU 貼回文字區域。
-
-僅供本機實驗，不可出貨：`VirtualQuery` 的可寫檢查不能保證 DMA／driver 不會同時
-覆寫畫面，也不能防止檢查後 mapping 改變，仍可能破圖或程式崩潰。未通過初次檢查
-會退回原路徑；寫回前第二次檢查失敗則回傳錯誤而不寫入。不修改既有 driver release
-規則。測完將此 SDK 選項改回 OFF 並重建 SDK，才會恢復正式路徑。

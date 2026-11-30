@@ -7,6 +7,9 @@
 #define MyAppPublisher "GIGABYTE"
 #define MyAppURL "https://www.gigabyte.com/tw"
 #define MyAppExeName "qt6_viewer.exe"
+#ifndef ViewerDistDir
+#define ViewerDistDir "build\Desktop_Qt_6_10_2_MSVC2022_64bit-Release\dist\qt6_viewer_win64"
+#endif
 
 [Setup]
 ; NOTE: The value of AppId uniquely identifies this application. Do not use the same AppId value in installers for other applications.
@@ -32,9 +35,9 @@ ArchitecturesInstallIn64BitMode=x64compatible
 DisableProgramGroupPage=yes
 ; Uncomment the following line to run in non administrative install mode (install for current user only).
 ;PrivilegesRequired=lowest
-OutputDir=C:\Users\mark\Desktop\GcaptureSDK\qt6\srcroot\build\installer
+OutputDir=build\installer
 OutputBaseFilename=GBT_viewer_setup_1.0.0
-SetupIconFile=C:\Users\mark\Desktop\GcaptureSDK\qt6\srcroot\apps\qt6_viewer\image\gigabyte.ico
+SetupIconFile=apps\qt6_viewer\image\gigabyte.ico
 SolidCompression=yes
 WizardStyle=modern dynamic
 
@@ -45,8 +48,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "C:\Users\mark\Desktop\GcaptureSDK\qt6\srcroot\build\Desktop_Qt_6_10_2_MSVC2022_64bit-Release\dist\qt6_viewer_win64\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "C:\Users\mark\Desktop\GcaptureSDK\qt6\srcroot\build\Desktop_Qt_6_10_2_MSVC2022_64bit-Release\dist\qt6_viewer_win64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#ViewerDistDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ViewerDistDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; NOTE: Don't use "Flags: ignoreversion" on any shared system files
 
 [Icons]

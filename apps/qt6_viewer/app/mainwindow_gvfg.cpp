@@ -99,7 +99,7 @@ bool MainWindow::startGvfgCapture(void *previewHwnd)
     currentProfile_.fps_den = 0;
 
     const bool audioEnabled = !ui->checkAudioMonitoring || ui->checkAudioMonitoring->isChecked();
-    const bool syncEnabled = !ui->checkGvfgAvSync || ui->checkGvfgAvSync->isChecked();
+    const bool syncEnabled = ui->checkGvfgAvSync && ui->checkGvfgAvSync->isChecked();
     if (!gvfg_->start(previewHwnd, deviceIndex_,
                       zeroCopyEnabled, audioEnabled, syncEnabled))
     {
