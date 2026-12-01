@@ -57,14 +57,10 @@ extern "C"
     /** Capture backend selection. */
     typedef enum
     {
-        /** Media Foundation CPU readback path. */
-        GCAP_BACKEND_WINMF_CPU = 0,
-        /** Media Foundation GPU/DXGI path. Recommended for WinMF preview when supported. */
-        GCAP_BACKEND_WINMF_GPU = 1,
         /** DirectShow raw-sink path. Recommended for DShow capture devices. */
-        GCAP_BACKEND_DSHOW = 2,
+        GCAP_BACKEND_DSHOW = 0,
         /** SDK chooses an available backend. Actual backend can be queried by gcap_get_active_backend(). */
-        GCAP_BACKEND_AUTO = 3
+        GCAP_BACKEND_AUTO = 1
     } gcap_backend_t;
 
     /** Profile negotiation mode. */
@@ -206,11 +202,13 @@ extern "C"
         gcap_signal_status_t negotiated;   /** Media type actually negotiated/delivered by the backend. */
         double runtime_fps;                /** Measured delivered-frame FPS. 0 means unknown/not running yet. */
         int active_backend;                /** gcap_backend_t value actually in use. */
-        char backend_name[32];             /** Display string, e.g. WinMF GPU / WinMF CPU / DShow Raw. */
+        char backend_name[32];             /** Display string, e.g. DirectShow. */
         char frame_source[32];             /** Display string, e.g. DXGI / CPU / RawSink. */
         char path_name[64];                /** Display string describing active preview/capture path. */
         char source_format[32];            /** Legacy display field: negotiated media subtype name. */
         char render_format[32];            /** Display field: canvas / scene processing format. */
+        char preview_adapter_name[160];    /** Actual D3D/DXGI adapter used by SDK preview processing when reported. */
+        int preview_adapter_index;         /** DXGI adapter index for preview_adapter_name, or -1 when unknown/default not resolved. */
         char input_signal_desc[64];        /** Display field: RGB/YUV, color space, bit depth, may be inferred. */
         char input_signal_note[32];        /** Display field: Inferred / Driver / Unknown. */
         char negotiated_desc[32];          /** Display field: RGB24 / NV12 / YUY2 / ARGB32 / etc. */
@@ -221,8 +219,8 @@ extern "C"
     /** Human-readable recording configuration currently selected by the SDK. */
     typedef struct
     {
-        char mode_name[64];       /** e.g. DShow + FFmpeg MP4 / Media Foundation Sink Writer. */
-        char encoder_name[160];   /** e.g. FFmpeg HEVC / H.265 Main10. */
+        char mode_name[64];       /** e.g. DShow + FFmpeg MP4. */
+        char encoder_name[160];   /** e.g. FFmpeg HEVC / H.265. */
         char input_format[32];    /** SDK pixel format name. */
         char output_format[32];   /** Encoder/muxer output pixel/codec description. */
         int input_bit_depth;
@@ -274,9 +272,6 @@ extern "C"
         char rgba16_path[512];      /** *_rgba16_expanded.raw, generated for 10-bit sources when RAW export is requested. */
         char rgba8_path[512];       /** *_rgba8.raw, generated for 8-bit hex-editor-friendly R8 G8 B8 A8 inspection. */
         char gigabyte_native_raw_path[512]; /** Headered mirror: *_gigabyte_abgr2101010.raw or *_gigabyte_bgra8.raw. */
-        char gigabyte_fp16_raw_path[512];   /** Reserved legacy field. Current snapshot export leaves this empty. */
-        char gigabyte_rgb10_u16_path[512];  /** Reserved legacy field. Current snapshot export leaves this empty. */
-        char gigabyte_rgba16_path[512];     /** Reserved legacy field. Current snapshot export leaves this empty. */
         char tiff_path[512];        /** *.tiff when TIFF export is requested. */
         char stats_path[512];       /** *.stats.txt when STATS export is requested. */
         char png_path[512];         /** *.png when PNG export is requested. */
@@ -308,68 +303,6 @@ extern "C"
         double avg_bitrate_kbps;
     } gcap_recording_stats_t;
 
-
-    /**
-     * Ramp-pattern validation status for gcap_tiff_analysis_t.
-     *
-     * Important: ramp validation is only meaningful for generated monotonic ramp test
-     * images. A real camera/HDMI frame usually returns GCAP_TIFF_RAMP_NOT_APPLICABLE;
-     * that does not mean the TIFF is 8-bit or invalid. Use likely_ten_bit_content,
-     * min/max, unique_value_count, and effective_bit_depth as the general bit-depth
-     * evidence for arbitrary images.
-     */
-    typedef enum
-    {
-        GCAP_TIFF_RAMP_NOT_CHECKED = 0,
-        GCAP_TIFF_RAMP_NOT_APPLICABLE = 1,
-        GCAP_TIFF_RAMP_DETECTED_VALID = 2,
-        GCAP_TIFF_RAMP_DETECTED_INVALID = 3
-    } gcap_tiff_ramp_status_t;
-
-    /** TIFF bit-depth / optional ramp-pattern analysis result. Fixed-size C struct for SDK clients. */
-    typedef struct
-    {
-        int ok;                         /** 1 = analysis succeeded, 0 = failed. */
-        char path[512];                 /** Input TIFF path, UTF-8 when available. */
-        char error[512];                /** Failure reason, UTF-8. Empty on success. */
-
-        int width;
-        int height;
-        int channels;
-        int bits_per_sample;
-        int samples_per_pixel;
-        int stored_bit_depth;
-        int effective_bit_depth;
-
-        char pixel_format_name[96];
-        char photometric[64];
-
-        uint64_t min_value;
-        uint64_t max_value;
-        uint64_t unique_value_count;
-
-        int likely_ten_bit_ramp;              /** Backward-compatible alias: 1 only when ramp_status == GCAP_TIFF_RAMP_DETECTED_VALID. */
-        int strict_ten_bit_ramp;              /** Strict monotonic ramp and likely 10-bit content. */
-        int visual_ten_bit_ramp_candidate;    /** A monotonic visual ramp pattern was detected, regardless of bit-depth validity. */
-        int likely_ten_bit_content;           /** General bit-depth evidence for arbitrary images; does not require a ramp pattern. */
-        int values_look_shifted_10bit;
-        int values_look_8bit_expanded;
-        int ramp_status;                      /** gcap_tiff_ramp_status_t. Non-ramp images should be NOT_APPLICABLE, not failed. */
-
-        char ramp_reason[512];
-        char strict_ramp_reason[512];
-        char visual_ramp_reason[512];
-        char ramp_note[512];                  /** Human-readable explanation of ramp_status. */
-
-        int sampled_row_y;
-        char sampled_row_source[96];
-        char sampled_row_logical10_rule[192];
-        char sampled_row_raw16_csv[4096];
-        char sampled_row_logical10_csv[4096];
-
-        int preview_stride_bytes;        /** RGBA64 preview stride. Use gcap_read_tiff_preview_rgba64() to read data. */
-        size_t preview_size_bytes;       /** Required RGBA64 preview buffer size. */
-    } gcap_tiff_analysis_t;
 
     typedef enum
     {
@@ -442,10 +375,7 @@ extern "C"
     typedef enum
     {
         GCAP_SOURCE_UNKNOWN = 0,
-        GCAP_SOURCE_WINMF_GPU = 1,
-        GCAP_SOURCE_WINMF_CPU = 2,
-        GCAP_SOURCE_DSHOW_RAWSINK = 3,
-        GCAP_SOURCE_DSHOW_RENDERER = 4 /** Legacy/debug renderer path. Prefer GCAP_SOURCE_DSHOW_RAWSINK for SDK clients. */
+        GCAP_SOURCE_DSHOW_RAWSINK = 1
     } gcap_frame_source_kind_t;
 
     /** Preferred raw frame callback payload. Plane pointers are valid only during callback. */
@@ -488,7 +418,7 @@ extern "C"
     /**
      * Installs a process-wide SDK log callback.
      *
-     * This is intended for SDK clients to receive WinMF/DShow/snapshot/recording
+     * This is intended for SDK clients to receive DirectShow/snapshot/recording
      * diagnostics in their own logging system. Passing cb = NULL disables the
      * callback. The callback may be invoked from SDK/backend worker threads.
      * The SDK may still also send messages to OutputDebugString on Windows as
@@ -571,7 +501,7 @@ extern "C"
      *
      * Parameters:
      *   path_utf8 - Output file path, UTF-8. MP4 is the intended container for
-     *               current FFmpeg/MF recorder paths.
+     *               current FFmpeg recorder path.
      *
      * Notes:
      *   Use gcap_get_recording_info() after profile/backend selection to show the
@@ -580,19 +510,20 @@ extern "C"
      */
     GCAP_API gcap_status_t gcap_start_recording(gcap_handle h, const char *path_utf8);
 
+    /**
+     * Set the maximum duration of each recording segment.
+     *
+     * Call before gcap_start_recording(). A value of zero disables the duration
+     * limit. The DirectShow recorder also keeps its 2 GiB capacity limit; the
+     * first limit reached starts a new segment at the next video keyframe.
+     */
+    GCAP_API gcap_status_t gcap_set_recording_segment_duration(gcap_handle h, uint32_t seconds);
+
     /** Stop active recording. Safe to call when recording is not active; backend may return GCAP_ESTATE. */
     GCAP_API gcap_status_t gcap_stop_recording(gcap_handle h);
 
     /** Stop capture/preview/callback delivery. Recording should be stopped first. */
     GCAP_API gcap_status_t gcap_stop(gcap_handle h);
-
-    /**
-     * Enumerate WASAPI capture endpoints.
-     *
-     * Legacy status-code API. New clients may prefer gcap_audio_device_count()
-     * and gcap_audio_enum_devices().
-     */
-    GCAP_API gcap_status_t gcap_enumerate_audio_devices(gcap_audio_device_t *out, int max, int *count);
 
     /**
      * Select WASAPI capture endpoint for recording.
@@ -618,16 +549,6 @@ extern "C"
 
     /** Query actual backend currently used by an opened/running handle. Returns -1 for invalid handle. */
     GCAP_API int gcap_get_active_backend(gcap_handle h);
-
-    /**
-     * Legacy snapshot helper.
-     *
-     * Prefer gcap_export_snapshot() for new SDK clients because it returns the
-     * generated paths and flags. This helper uses base_path_utf8 plus SDK-defined
-     * suffixes and writes requested RAW/TIFF/STATS outputs.
-     */
-    GCAP_API gcap_status_t gcap_export_preview_scene_rgb10(gcap_handle h, const char *base_path_utf8,
-                                                           int export_raw, int export_tiff, int export_stats);
 
     /**
      * Export a snapshot from the current preview scene/readback path.
@@ -709,17 +630,14 @@ extern "C"
     /** Reset ProcAmp settings to backend defaults/neutral values. */
     GCAP_API gcap_status_t gcap_reset_procamp(gcap_handle h);
 
-    /** Legacy audio count helper. Prefer gcap_audio_device_count() for new code. */
-    GCAP_API int gcap_get_audio_device_count(void);
-
-    /** Legacy audio enumeration helper. Prefer gcap_audio_enum_devices() for new code. Returns number written, or total if out_devices is null. */
-    GCAP_API int gcap_enum_audio_devices(gcap_audio_device_t *out_devices, int max_devices);
-
     /** Return number of active WASAPI capture devices. */
     GCAP_API int gcap_audio_device_count(void);
 
     /** Enumerate active WASAPI capture devices. Returns number written, or total if out_devices is null or max_devices <= 0. */
     GCAP_API int gcap_audio_enum_devices(gcap_audio_device_t *out_devices, int max_devices);
+
+    /** Best-effort match from the selected video capture device name to a WASAPI capture endpoint. */
+    GCAP_API int gcap_audio_find_device_for_capture(const char *capture_device_name_utf8, gcap_audio_device_t *out_device);
 
     /** Return stable SDK pixel format display name. Never returns null. */
     GCAP_API const char *gcap_pixfmt_name(gcap_pixfmt_t fmt);
@@ -745,7 +663,7 @@ extern "C"
     /** Return stable frame source display name. Never returns null. */
     GCAP_API const char *gcap_source_kind_name(int source_kind);
 
-    /** Return non-zero when the recording helper would choose HEVC/H.265 Main10 for the input format. */
+    /** Return non-zero when the recording helper would choose HEVC/H.265 for the input format. */
     GCAP_API int gcap_recording_uses_hevc_main10(gcap_pixfmt_t fmt);
 
     /** Return human-readable recording mode name for a backend. Never returns null. */
@@ -787,35 +705,6 @@ extern "C"
      */
     GCAP_API gcap_status_t gcap_frame_to_bgra8(const gcap_frame_packet_t *src, void *dst, int dst_stride);
 
-
-    /**
-     * Analyze a TIFF file written by SDK snapshot export or any WIC-readable TIFF.
-     *
-     * The analysis uses Windows Imaging Component on Windows and reports stored
-     * bit depth, effective bit depth heuristics, min/max/unique values, and
-     * optional ramp-pattern validation. Ramp validation is only meaningful for
-     * generated monotonic ramp test images; normal camera/HDMI content commonly
-     * reports GCAP_TIFF_RAMP_NOT_APPLICABLE. That is not a failure and does not
-     * imply 8-bit content. Use likely_ten_bit_content and the value statistics
-     * as the general bit-depth evidence for arbitrary images.
-     *
-     * It does not allocate memory for the caller.
-     */
-    GCAP_API gcap_status_t gcap_analyze_tiff(const char *path_utf8, gcap_tiff_analysis_t *out);
-
-    /**
-     * Decode the first TIFF frame into RGBA64 little-endian pixels for preview.
-     *
-     * Pass dst = NULL or dst_size = 0 to query required_size/width/height/stride.
-     * The destination buffer must be at least required_size bytes.
-     */
-    GCAP_API gcap_status_t gcap_read_tiff_preview_rgba64(const char *path_utf8,
-                                                         void *dst,
-                                                         size_t dst_size,
-                                                         int *width,
-                                                         int *height,
-                                                         int *stride_bytes,
-                                                         size_t *required_size);
 
     /** Return human-readable status string. Never returns null. */
     GCAP_API const char *gcap_strerror(gcap_status_t);

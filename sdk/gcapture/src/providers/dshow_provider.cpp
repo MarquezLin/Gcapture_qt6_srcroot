@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <dshow.h>
 #include <d3d9.h>
+#include <dxgi1_2.h>
 #include <vmr9.h>
 #include <evcode.h>
 #include "../core/logging.h"
@@ -12,13 +13,11 @@
 #include "ffmpeg_video_recorder.h"
 #include <objbase.h>
 #include <dvdmedia.h>
-#include <mfapi.h>
 #include <stdio.h>
 #include <chrono>
 #include <cstring>
 #include <cmath>
 #include <algorithm>
-#include <cstdlib>
 
 using Microsoft::WRL::ComPtr;
 
@@ -41,23 +40,6 @@ namespace
         char buf[1024] = {};
         sprintf_s(buf, "[DShow] %s hr=0x%08X (%s)", prefix, static_cast<unsigned>(hr), sys[0] ? sys : "n/a");
         gcap_log_debug(buf);
-    }
-
-    static int readEnvIntClamp(const char *name, int defaultValue, int minValue, int maxValue)
-    {
-        char buf[64] = {};
-        DWORD n = GetEnvironmentVariableA(name, buf, static_cast<DWORD>(sizeof(buf)));
-        if (n == 0 || n >= sizeof(buf))
-            return defaultValue;
-        char *end = nullptr;
-        long v = strtol(buf, &end, 10);
-        if (end == buf)
-            return defaultValue;
-        if (v < minValue)
-            v = minValue;
-        if (v > maxValue)
-            v = maxValue;
-        return static_cast<int>(v);
     }
 
     static bool mediaTypeToVideoInfo(const AM_MEDIA_TYPE *pmt, int &w, int &h, int &fpsNum, int &fpsDen)
@@ -113,6 +95,59 @@ namespace
         return std::string(buf);
     }
 
+    static bool sameLuid(const LUID &a, const LUID &b)
+    {
+        return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+    }
+
+    static int dxgiAdapterIndexForLuid(const LUID &luid)
+    {
+        ComPtr<IDXGIFactory1> factory;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory)
+            return -1;
+
+        for (UINT i = 0;; ++i)
+        {
+            ComPtr<IDXGIAdapter1> adapter;
+            const HRESULT hr = factory->EnumAdapters1(i, &adapter);
+            if (hr == DXGI_ERROR_NOT_FOUND)
+                break;
+            if (FAILED(hr) || !adapter)
+                continue;
+
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(adapter->GetDesc1(&desc)) && sameLuid(desc.AdapterLuid, luid))
+                return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    static void fillPreviewAdapterInfo(ID3D11Device *device, gcap_runtime_info_t &out)
+    {
+        out.preview_adapter_index = -1;
+        if (!device)
+            return;
+
+        ComPtr<IDXGIDevice> dxgiDevice;
+        if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgiDevice))) || !dxgiDevice)
+            return;
+
+        ComPtr<IDXGIAdapter> adapter;
+        if (FAILED(dxgiDevice->GetAdapter(&adapter)) || !adapter)
+            return;
+
+        DXGI_ADAPTER_DESC desc{};
+        if (FAILED(adapter->GetDesc(&desc)))
+            return;
+
+        char name[sizeof(out.preview_adapter_name)] = {};
+        WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1,
+                            name, static_cast<int>(sizeof(name)), nullptr, nullptr);
+        if (name[0])
+            strncpy_s(out.preview_adapter_name, name, _TRUNCATE);
+        out.preview_adapter_index = dxgiAdapterIndexForLuid(desc.AdapterLuid);
+    }
+
 
     static DWORD makeFourcc(char a, char b, char c, char d)
     {
@@ -149,11 +184,11 @@ namespace
 
     static bool isUnsupportedPacked10BitSubtype(const GUID &g)
     {
-        // Blackmagic commonly exposes v210/r210. Keep them visible in capability logs,
-        // but do not actively SetFormat to them until the raw pipeline implements real
-        // v210/r210 unpack. Otherwise ProviderGetFormat can be v210 while graph connect
+        // Blackmagic commonly exposes r210. Keep it visible in capability logs,
+        // but do not actively SetFormat to it until the raw pipeline implements real
+        // r210 unpack. Otherwise ProviderGetFormat can be r210 while graph connect
         // later negotiates RGB32, making BackendFmt and ActualSample disagree.
-        return isV210(g) || isR210(g);
+        return isR210(g);
     }
 
 
@@ -175,22 +210,24 @@ namespace
     static int dshowAutoSubtypeOrder(const GUID &g)
     {
         // Lower is preferred. Keep this limited to formats the current raw path can actually ingest.
-        if (g == MEDIASUBTYPE_Y210 || g == MFVideoFormat_Y210)
+        if (g == MEDIASUBTYPE_Y210 || g == MEDIASUBTYPE_Y210)
             return 0;
-        if (g == MEDIASUBTYPE_YUY2 || g == MFVideoFormat_YUY2)
+        if (isV210(g))
             return 1;
-        if (isHDYC(g))
+        if (g == MEDIASUBTYPE_YUY2 || g == MEDIASUBTYPE_YUY2)
             return 2;
-        if (isUYVY(g))
+        if (isHDYC(g))
             return 3;
-        if (g == MEDIASUBTYPE_NV12 || g == MFVideoFormat_NV12)
+        if (isUYVY(g))
             return 4;
-        if (g == MEDIASUBTYPE_ARGB32 || g == MFVideoFormat_ARGB32)
+        if (g == MEDIASUBTYPE_NV12 || g == MEDIASUBTYPE_NV12)
             return 5;
-        if (g == MEDIASUBTYPE_RGB32)
+        if (g == MEDIASUBTYPE_ARGB32 || g == MEDIASUBTYPE_ARGB32)
             return 6;
-        if (g == MEDIASUBTYPE_RGB24)
+        if (g == MEDIASUBTYPE_RGB32)
             return 7;
+        if (g == MEDIASUBTYPE_RGB24)
+            return 8;
         return 100;
     }
 
@@ -219,19 +256,21 @@ namespace
 
         if (isHDYC(g))
             score += 0;
-        else if (g == MEDIASUBTYPE_YUY2 || g == MFVideoFormat_YUY2)
+        else if (isV210(g))
+            score += 50;
+        else if (g == MEDIASUBTYPE_YUY2 || g == MEDIASUBTYPE_YUY2)
             score += 100;
         else if (isUYVY(g))
             score += 200;
-        else if (g == MEDIASUBTYPE_ARGB32 || g == MFVideoFormat_ARGB32)
+        else if (g == MEDIASUBTYPE_ARGB32 || g == MEDIASUBTYPE_ARGB32)
             score += 300;
         else if (g == MEDIASUBTYPE_RGB32)
             score += 400;
         else if (g == MEDIASUBTYPE_RGB24)
             score += 500;
-        else if (g == MEDIASUBTYPE_NV12 || g == MFVideoFormat_NV12)
+        else if (g == MEDIASUBTYPE_NV12 || g == MEDIASUBTYPE_NV12)
             score += 600;
-        else if (g == MEDIASUBTYPE_Y210 || g == MFVideoFormat_Y210)
+        else if (g == MEDIASUBTYPE_Y210 || g == MEDIASUBTYPE_Y210)
             score += 700;
         else
             score += 10000;
@@ -243,13 +282,13 @@ namespace
     {
         if (g == GUID{})
             return "(none)";
-        if (g == MEDIASUBTYPE_NV12 || g == MFVideoFormat_NV12)
+        if (g == MEDIASUBTYPE_NV12 || g == MEDIASUBTYPE_NV12)
             return "NV12";
-        if (g == MEDIASUBTYPE_YUY2 || g == MFVideoFormat_YUY2)
+        if (g == MEDIASUBTYPE_YUY2 || g == MEDIASUBTYPE_YUY2)
             return "YUY2";
-        if (g == MEDIASUBTYPE_Y210 || g == MFVideoFormat_Y210)
+        if (g == MEDIASUBTYPE_Y210 || g == MEDIASUBTYPE_Y210)
             return "Y210";
-        if (g == MFVideoFormat_P010)
+        if (g == MEDIASUBTYPE_P010)
             return "P010";
         if (g == MEDIASUBTYPE_MJPG)
             return "MJPG";
@@ -265,7 +304,7 @@ namespace
             return "RGB24";
         if (g == MEDIASUBTYPE_RGB32)
             return "RGB32";
-        if (g == MEDIASUBTYPE_ARGB32 || g == MFVideoFormat_ARGB32)
+        if (g == MEDIASUBTYPE_ARGB32 || g == MEDIASUBTYPE_ARGB32)
             return "ARGB32";
         return "UNKNOWN";
     }
@@ -320,8 +359,9 @@ namespace
 
     static GUID subtypeFromProfileFmt(int fmt)
     {
-        return (fmt == GCAP_FMT_P010)   ? MFVideoFormat_P010
+        return (fmt == GCAP_FMT_P010)   ? MEDIASUBTYPE_P010
                : (fmt == GCAP_FMT_Y210) ? MEDIASUBTYPE_Y210
+               : (fmt == GCAP_FMT_V210) ? makeDShowFourccSubtype('v', '2', '1', '0')
                : (fmt == GCAP_FMT_NV12) ? MEDIASUBTYPE_NV12
                : (fmt == GCAP_FMT_YUY2) ? MEDIASUBTYPE_YUY2
                : (fmt == GCAP_FMT_ARGB) ? MEDIASUBTYPE_ARGB32
@@ -330,15 +370,17 @@ namespace
 
     static gcap_pixfmt_t gcapFmtFromDShowSubtype(const GUID &g)
     {
-        if (g == MEDIASUBTYPE_NV12 || g == MFVideoFormat_NV12)
+        if (g == MEDIASUBTYPE_NV12 || g == MEDIASUBTYPE_NV12)
             return GCAP_FMT_NV12;
-        if (g == MEDIASUBTYPE_YUY2 || g == MFVideoFormat_YUY2 || isHDYC(g) || isUYVY(g))
+        if (g == MEDIASUBTYPE_YUY2 || g == MEDIASUBTYPE_YUY2 || isHDYC(g) || isUYVY(g))
             return GCAP_FMT_YUY2;
-        if (g == MFVideoFormat_P010)
+        if (g == MEDIASUBTYPE_P010)
             return GCAP_FMT_P010;
-        if (g == MEDIASUBTYPE_Y210 || g == MFVideoFormat_Y210)
+        if (g == MEDIASUBTYPE_Y210 || g == MEDIASUBTYPE_Y210)
             return GCAP_FMT_Y210;
-        if (g == MEDIASUBTYPE_ARGB32 || g == MFVideoFormat_ARGB32 || g == MEDIASUBTYPE_RGB32 || g == MEDIASUBTYPE_RGB24)
+        if (isV210(g))
+            return GCAP_FMT_V210;
+        if (g == MEDIASUBTYPE_ARGB32 || g == MEDIASUBTYPE_ARGB32 || g == MEDIASUBTYPE_RGB32 || g == MEDIASUBTYPE_RGB24)
             return GCAP_FMT_ARGB;
         return GCAP_FMT_NV12;
     }
@@ -348,32 +390,48 @@ namespace
         return fmt == GCAP_FMT_NV12 || fmt == GCAP_FMT_YUY2 || fmt == GCAP_FMT_ARGB || fmt == GCAP_FMT_P010 || fmt == GCAP_FMT_Y210;
     }
 
+    static bool toFfmpegPixelFormat(gcap_pixfmt_t source,
+                                    FfmpegVideoPixelFormat &destination)
+    {
+        switch (source)
+        {
+        case GCAP_FMT_NV12: destination = FfmpegVideoPixelFormat::Nv12; return true;
+        case GCAP_FMT_YUY2: destination = FfmpegVideoPixelFormat::Yuy2; return true;
+        case GCAP_FMT_ARGB: destination = FfmpegVideoPixelFormat::Bgra32; return true;
+        case GCAP_FMT_P010: destination = FfmpegVideoPixelFormat::P010; return true;
+        case GCAP_FMT_Y210: destination = FfmpegVideoPixelFormat::Y210; return true;
+        default: return false;
+        }
+    }
 
-    static bool ffmpegUseHevcMain10(gcap_pixfmt_t fmt)
+
+    static bool ffmpegUseHevc(gcap_pixfmt_t fmt)
     {
         return fmt == GCAP_FMT_P010 || fmt == GCAP_FMT_Y210;
     }
 
     static const char *ffmpegRecordCodecName(gcap_pixfmt_t fmt)
     {
-        return ffmpegUseHevcMain10(fmt) ? "HEVC Main10" : "H264";
+        return ffmpegUseHevc(fmt) ? "HEVC" : "H264";
     }
 
     static int dshowQualityRank(const GUID &g)
     {
-        if (g == MFVideoFormat_P010)
+        if (g == MEDIASUBTYPE_P010)
             return 6;
-        if (g == MEDIASUBTYPE_Y210 || g == MFVideoFormat_Y210)
+        if (g == MEDIASUBTYPE_Y210 || g == MEDIASUBTYPE_Y210)
             return 5;
-        if (g == MEDIASUBTYPE_YUY2 || g == MFVideoFormat_YUY2)
+        if (isV210(g))
+            return 5;
+        if (g == MEDIASUBTYPE_YUY2 || g == MEDIASUBTYPE_YUY2)
             return 4;
-        if (g == MEDIASUBTYPE_NV12 || g == MFVideoFormat_NV12)
+        if (g == MEDIASUBTYPE_NV12 || g == MEDIASUBTYPE_NV12)
             return 3;
         if (isUnsupportedPacked10BitSubtype(g))
             return 0;
         if (isHDYC(g) || isUYVY(g))
             return 4;
-        if (g == MEDIASUBTYPE_ARGB32 || g == MFVideoFormat_ARGB32 || g == MEDIASUBTYPE_RGB32)
+        if (g == MEDIASUBTYPE_ARGB32 || g == MEDIASUBTYPE_ARGB32 || g == MEDIASUBTYPE_RGB32)
             return 2;
         if (g == MEDIASUBTYPE_RGB24)
             return 1;
@@ -824,6 +882,7 @@ bool DShowProvider::getRuntimeInfo(gcap_runtime_info_t &out)
     }
 
     out.runtime_fps = rawRenderer_.runtimeFpsAvg();
+    out.preview_adapter_index = -1;
     out.active_backend = GCAP_BACKEND_DSHOW;
     strcpy_s(out.backend_name, rawOnlyActive_ ? "DShow Raw" : "DShow");
     strcpy_s(out.path_name, rawOnlyActive_ ? "DShow Raw Preview" : "DShow VMR9 Preview");
@@ -837,15 +896,17 @@ bool DShowProvider::getRuntimeInfo(gcap_runtime_info_t &out)
         strcpy_s(out.render_format, pipeline_ ? (pipeline_->preview_swapchain_10bit() ? "FP16 Scene -> 10bit Swapchain" : "FP16 Scene -> 8bit Swapchain") : "FP16 Scene");
     else
         strcpy_s(out.render_format, "Renderer Native");
+    if (rawOnlyActive_)
+        fillPreviewAdapterInfo(d3d_.Get(), out);
     fill_runtime_signal_text(out);
     // BackendFmt in the UI should show the DirectShow subtype that is actually active
     // after graph/raw-sink negotiation. Do not collapse HDYC/UYVY into generic YUY2.
     if (subtype_ != MEDIASUBTYPE_NULL)
         strcpy_s(out.negotiated_desc, subtypeName(subtype_));
     if (!selectableCapsInline_.empty())
-        strcpy_s(out.selectable_caps_inline, selectableCapsInline_.c_str());
+        strncpy_s(out.selectable_caps_inline, selectableCapsInline_.c_str(), _TRUNCATE);
     if (!selectableCapsTooltip_.empty())
-        strcpy_s(out.selectable_caps_tooltip, selectableCapsTooltip_.c_str());
+        strncpy_s(out.selectable_caps_tooltip, selectableCapsTooltip_.c_str(), _TRUNCATE);
     return true;
 }
 
@@ -894,8 +955,8 @@ bool DShowProvider::getRecordingStats(gcap_recording_stats_t &out)
     out.fps_num = static_cast<int>(recordingFpsNum_ ? recordingFpsNum_ : 30);
     out.fps_den = static_cast<int>(recordingFpsDen_ ? recordingFpsDen_ : 1);
     out.input_pixfmt = gcapFmtFromDShowSubtype(subtype_);
-    out.output_bit_depth = ffmpegUseHevcMain10(out.input_pixfmt) ? 10 : 8;
-    strcpy_s(out.encoder_name, ffmpegUseHevcMain10(out.input_pixfmt) ? "FFmpeg HEVC / H.265 Main10" : "FFmpeg H.264 / AVC");
+    out.output_bit_depth = 8;
+    strcpy_s(out.encoder_name, ffmpegUseHevc(out.input_pixfmt) ? "FFmpeg HEVC / H.265" : "FFmpeg H.264 / AVC");
     strcpy_s(out.muxer_name, "MP4 / FFmpeg");
     return true;
 }
@@ -1061,8 +1122,6 @@ bool DShowProvider::configureCaptureFormat(IAMStreamConfig *streamConfig)
     bool uyvyAvailable = false;
     bool v210Available = false;
     bool r210Available = false;
-    bool hdyc1080p60Available = false;
-    bool argb321080p60Available = false;
 
     struct AutoHdCandidate
     {
@@ -1086,15 +1145,15 @@ bool DShowProvider::configureCaptureFormat(IAMStreamConfig *streamConfig)
             explicitSubtypeAvailable = true;
         if (driverDefaultSubtype != GUID{} && scan->subtype == driverDefaultSubtype)
             driverDefaultSubtypeAvailable = true;
-        if (scan->subtype == MFVideoFormat_P010)
+        if (scan->subtype == MEDIASUBTYPE_P010)
             p010Available = true;
-        else if (scan->subtype == MEDIASUBTYPE_Y210 || scan->subtype == MFVideoFormat_Y210)
+        else if (scan->subtype == MEDIASUBTYPE_Y210 || scan->subtype == MEDIASUBTYPE_Y210)
             y210Available = true;
-        else if (scan->subtype == MEDIASUBTYPE_YUY2 || scan->subtype == MFVideoFormat_YUY2)
+        else if (scan->subtype == MEDIASUBTYPE_YUY2 || scan->subtype == MEDIASUBTYPE_YUY2)
             yuy2Available = true;
-        else if (scan->subtype == MEDIASUBTYPE_NV12 || scan->subtype == MFVideoFormat_NV12)
+        else if (scan->subtype == MEDIASUBTYPE_NV12 || scan->subtype == MEDIASUBTYPE_NV12)
             nv12Available = true;
-        else if (scan->subtype == MEDIASUBTYPE_ARGB32 || scan->subtype == MFVideoFormat_ARGB32)
+        else if (scan->subtype == MEDIASUBTYPE_ARGB32 || scan->subtype == MEDIASUBTYPE_ARGB32)
             argb32Available = true;
         else if (scan->subtype == MEDIASUBTYPE_RGB32)
             rgb32Available = true;
@@ -1111,13 +1170,6 @@ bool DShowProvider::configureCaptureFormat(IAMStreamConfig *streamConfig)
 
         int capW = 0, capH = 0, capFpsNum = 0, capFpsDen = 0;
         const bool capInfoOk = mediaTypeToVideoInfo(scan, capW, capH, capFpsNum, capFpsDen);
-        if (capInfoOk && isCommon1080p60Mode(scan->subtype, capW, capH, capFpsNum, capFpsDen))
-        {
-            if (isHDYC(scan->subtype))
-                hdyc1080p60Available = true;
-            if (scan->subtype == MEDIASUBTYPE_ARGB32 || scan->subtype == MFVideoFormat_ARGB32)
-                argb321080p60Available = true;
-        }
         const int autoOrder = dshowAutoSubtypeOrder(scan->subtype);
         if (capInfoOk && isHdResolution(capW, capH) && autoOrder < 100 && !isUnsupportedPacked10BitSubtype(scan->subtype))
         {
@@ -1144,30 +1196,52 @@ bool DShowProvider::configureCaptureFormat(IAMStreamConfig *streamConfig)
 
     const bool broadcastLikeCapsAvailableForPolicy = hdycAvailable || v210Available || r210Available;
     const bool broadcastLikeDeviceForPolicy = blackmagicLikeDevice_ || broadcastLikeCapsAvailableForPolicy;
-    const bool explicitArgb32Requested = (explicitSubtype == MEDIASUBTYPE_ARGB32 || explicitSubtype == MFVideoFormat_ARGB32);
-    const bool avoidExplicitArgb32Fallback = explicitArgb32Requested &&
-                                            explicitSubtypeAvailable &&
-                                            broadcastLikeDeviceForPolicy &&
-                                            hdyc1080p60Available &&
-                                            !argb321080p60Available;
+    const bool explicitArgb32Requested = (explicitSubtype == MEDIASUBTYPE_ARGB32 || explicitSubtype == MEDIASUBTYPE_ARGB32);
+    const bool explicitProfileWithoutGeometry = !profileAuto &&
+                                                profile_.width <= 0 &&
+                                                profile_.height <= 0 &&
+                                                profile_.fps_num <= 0;
+    if (explicitProfileWithoutGeometry &&
+        broadcastLikeDeviceForPolicy &&
+        driverDefaultValid &&
+        isSdFallbackResolution(driverDefaultW, driverDefaultH) &&
+        autoHdCandidate.valid)
+    {
+        wantW = autoHdCandidate.w;
+        wantH = autoHdCandidate.h;
+        if (autoHdCandidate.fpsNum > 0 && autoHdCandidate.fpsDen > 0)
+        {
+            wantFpsNum = autoHdCandidate.fpsNum;
+            wantFpsDen = autoHdCandidate.fpsDen;
+        }
 
-    if (explicitSubtype != GUID{} && explicitSubtypeAvailable && !avoidExplicitArgb32Fallback)
+        char msg[768] = {};
+        const std::string defaultGuid = guidToString(driverDefaultSubtype);
+        const std::string hdGuid = guidToString(autoHdCandidate.subtype);
+        sprintf_s(msg,
+                  "[DShow] capture format policy: explicit %s has no requested geometry; ignored SD-resolution driver default %s guid=%s %dx%d and prefer HD geometry from cap[%d] %s guid=%s %dx%d %.2ffps. SD/HD here means resolution class, not SDI/HDMI.",
+                  subtypeName(explicitSubtype),
+                  subtypeName(driverDefaultSubtype),
+                  defaultGuid.c_str(),
+                  driverDefaultW,
+                  driverDefaultH,
+                  autoHdCandidate.index,
+                  subtypeName(autoHdCandidate.subtype),
+                  hdGuid.c_str(),
+                  autoHdCandidate.w,
+                  autoHdCandidate.h,
+                  (autoHdCandidate.fpsNum > 0 && autoHdCandidate.fpsDen > 0) ? ((double)autoHdCandidate.fpsNum / (double)autoHdCandidate.fpsDen) : 0.0);
+        gcap_log_debug(msg);
+    }
+
+    if (explicitSubtype != GUID{} && explicitSubtypeAvailable)
     {
         preferredSubtype = explicitSubtype;
         dshow_log("[DShow] capture format policy: explicit profile format is available; use it as first preference");
     }
     else if (explicitArgb32Requested)
     {
-        if (avoidExplicitArgb32Fallback && hdycAvailable)
-        {
-            preferredSubtype = makeDShowFourccSubtype('H', 'D', 'Y', 'C');
-            wantW = 1920;
-            wantH = 1080;
-            wantFpsNum = 60;
-            wantFpsDen = 1;
-            dshow_log("[DShow] capture format policy: explicit ARGB32 is available only as a non-1080p60 fallback on a Blackmagic/broadcast-like device; prefer HDYC 1920x1080 60fps instead");
-        }
-        else if (argb32Available)
+        if (argb32Available)
             preferredSubtype = MEDIASUBTYPE_ARGB32;
         else if (rgb32Available)
             preferredSubtype = MEDIASUBTYPE_RGB32;
@@ -1183,10 +1257,9 @@ bool DShowProvider::configureCaptureFormat(IAMStreamConfig *streamConfig)
             preferredSubtype = MEDIASUBTYPE_NV12;
         else if (y210Available)
             preferredSubtype = MEDIASUBTYPE_Y210;
-        if (!avoidExplicitArgb32Fallback)
-            dshow_log("[DShow] capture format policy: explicit ARGB32 unavailable; fallback prefers RGB32/RGB24/HDYC/UYVY before YUY2/NV12; skip v210/r210 until unpack is implemented");
+        dshow_log("[DShow] capture format policy: explicit ARGB32 unavailable; fallback prefers RGB32/RGB24/HDYC/UYVY before YUY2/NV12");
     }
-    else if (explicitSubtype == MEDIASUBTYPE_NV12 || explicitSubtype == MFVideoFormat_NV12)
+    else if (explicitSubtype == MEDIASUBTYPE_NV12 || explicitSubtype == MEDIASUBTYPE_NV12)
     {
         if (nv12Available)
             preferredSubtype = MEDIASUBTYPE_NV12;
@@ -1194,30 +1267,40 @@ bool DShowProvider::configureCaptureFormat(IAMStreamConfig *streamConfig)
             preferredSubtype = MEDIASUBTYPE_YUY2;
         else if (y210Available)
             preferredSubtype = MEDIASUBTYPE_Y210;
+        else if (v210Available)
+            preferredSubtype = makeDShowFourccSubtype('v', '2', '1', '0');
         else if (rgb32Available)
             preferredSubtype = MEDIASUBTYPE_RGB32;
         else if (rgb24Available)
             preferredSubtype = MEDIASUBTYPE_RGB24;
-        dshow_log("[DShow] capture format policy: explicit NV12 unavailable; fallback prefers YUY2/Y210 before RGB");
+        dshow_log("[DShow] capture format policy: explicit NV12 unavailable; fallback prefers YUY2/Y210/v210 before RGB");
     }
-    else if (explicitSubtype == MEDIASUBTYPE_YUY2 || explicitSubtype == MFVideoFormat_YUY2)
+    else if (explicitSubtype == MEDIASUBTYPE_YUY2 || explicitSubtype == MEDIASUBTYPE_YUY2)
     {
         if (yuy2Available)
             preferredSubtype = MEDIASUBTYPE_YUY2;
+        else if (hdycAvailable)
+            preferredSubtype = makeDShowFourccSubtype('H', 'D', 'Y', 'C');
+        else if (uyvyAvailable)
+            preferredSubtype = makeDShowFourccSubtype('U', 'Y', 'V', 'Y');
         else if (y210Available)
             preferredSubtype = MEDIASUBTYPE_Y210;
+        else if (v210Available)
+            preferredSubtype = makeDShowFourccSubtype('v', '2', '1', '0');
         else if (nv12Available)
             preferredSubtype = MEDIASUBTYPE_NV12;
         else if (rgb32Available)
             preferredSubtype = MEDIASUBTYPE_RGB32;
         else if (rgb24Available)
             preferredSubtype = MEDIASUBTYPE_RGB24;
-        dshow_log("[DShow] capture format policy: explicit YUY2 unavailable; fallback prefers Y210/NV12 before RGB");
+        dshow_log("[DShow] capture format policy: explicit YUY2 unavailable; fallback prefers HDYC/UYVY/Y210/v210/NV12 before RGB");
     }
-    else if (explicitSubtype == MEDIASUBTYPE_Y210 || explicitSubtype == MFVideoFormat_Y210)
+    else if (explicitSubtype == MEDIASUBTYPE_Y210 || explicitSubtype == MEDIASUBTYPE_Y210)
     {
         if (y210Available)
             preferredSubtype = MEDIASUBTYPE_Y210;
+        else if (v210Available)
+            preferredSubtype = makeDShowFourccSubtype('v', '2', '1', '0');
         else if (yuy2Available)
             preferredSubtype = MEDIASUBTYPE_YUY2;
         else if (nv12Available)
@@ -1226,12 +1309,12 @@ bool DShowProvider::configureCaptureFormat(IAMStreamConfig *streamConfig)
             preferredSubtype = MEDIASUBTYPE_RGB32;
         else if (rgb24Available)
             preferredSubtype = MEDIASUBTYPE_RGB24;
-        dshow_log("[DShow] capture format policy: explicit Y210 unavailable; fallback prefers YUY2/NV12 before RGB");
+        dshow_log("[DShow] capture format policy: explicit Y210 unavailable; fallback prefers v210/YUY2/NV12 before RGB");
     }
-    else if (explicitSubtype == MFVideoFormat_P010)
+    else if (isV210(explicitSubtype))
     {
-        if (p010Available)
-            preferredSubtype = MFVideoFormat_P010;
+        if (v210Available)
+            preferredSubtype = makeDShowFourccSubtype('v', '2', '1', '0');
         else if (y210Available)
             preferredSubtype = MEDIASUBTYPE_Y210;
         else if (yuy2Available)
@@ -1242,7 +1325,25 @@ bool DShowProvider::configureCaptureFormat(IAMStreamConfig *streamConfig)
             preferredSubtype = MEDIASUBTYPE_RGB32;
         else if (rgb24Available)
             preferredSubtype = MEDIASUBTYPE_RGB24;
-        dshow_log("[DShow] capture format policy: explicit P010 unavailable; fallback prefers Y210/YUY2/NV12 before RGB");
+        dshow_log("[DShow] capture format policy: explicit v210 unavailable; fallback prefers Y210/YUY2/NV12 before RGB");
+    }
+    else if (explicitSubtype == MEDIASUBTYPE_P010)
+    {
+        if (p010Available)
+            preferredSubtype = MEDIASUBTYPE_P010;
+        else if (y210Available)
+            preferredSubtype = MEDIASUBTYPE_Y210;
+        else if (v210Available)
+            preferredSubtype = makeDShowFourccSubtype('v', '2', '1', '0');
+        else if (yuy2Available)
+            preferredSubtype = MEDIASUBTYPE_YUY2;
+        else if (nv12Available)
+            preferredSubtype = MEDIASUBTYPE_NV12;
+        else if (rgb32Available)
+            preferredSubtype = MEDIASUBTYPE_RGB32;
+        else if (rgb24Available)
+            preferredSubtype = MEDIASUBTYPE_RGB24;
+        dshow_log("[DShow] capture format policy: explicit P010 unavailable; fallback prefers Y210/v210/YUY2/NV12 before RGB");
     }
     else
     {
@@ -1295,6 +1396,8 @@ bool DShowProvider::configureCaptureFormat(IAMStreamConfig *streamConfig)
         {
             if (y210Available)
                 preferredSubtype = MEDIASUBTYPE_Y210;
+            else if (v210Available)
+                preferredSubtype = makeDShowFourccSubtype('v', '2', '1', '0');
             else if (yuy2Available)
                 preferredSubtype = MEDIASUBTYPE_YUY2;
             else if (hdycAvailable)
@@ -1310,11 +1413,10 @@ bool DShowProvider::configureCaptureFormat(IAMStreamConfig *streamConfig)
             else if (rgb24Available)
                 preferredSubtype = MEDIASUBTYPE_RGB24;
             // Auto mode: do not silently fall into P010. Only use P010 when explicitly requested and advertised.
-            // v210/r210 are listed for diagnostics only until packed 10-bit unpack is implemented.
             char msg[640] = {};
             const std::string defaultGuid = guidToString(driverDefaultSubtype);
             sprintf_s(msg,
-                      "[DShow] capture format policy: Auto/Device Default driver default unavailable; default=%s guid=%s available=%d, fallback order Y210 > YUY2/HDYC/UYVY > NV12 > ARGB32 > RGB32 > RGB24; skip v210/r210 until unpack is implemented (P010 explicit-only)",
+                      "[DShow] capture format policy: Auto/Device Default driver default unavailable; default=%s guid=%s available=%d, fallback order Y210 > v210 > YUY2/HDYC/UYVY > NV12 > ARGB32 > RGB32 > RGB24 (P010 explicit-only)",
                       subtypeName(driverDefaultSubtype), defaultGuid.c_str(), driverDefaultSubtypeAvailable ? 1 : 0);
             gcap_log_debug(msg);
         }
@@ -1353,20 +1455,6 @@ bool DShowProvider::configureCaptureFormat(IAMStreamConfig *streamConfig)
             char skipMsg[640] = {};
             sprintf_s(skipMsg,
                       "[DShow] skip SetFormat candidate cap[%d] %s guid=%s %dx%d: packed 10-bit subtype is not supported by current raw pipeline",
-                      i, subtypeName(pmt->subtype), skipGuid.c_str(), w, h);
-            gcap_log_debug(skipMsg);
-            freeMediaType(pmt);
-            continue;
-        }
-
-        if (avoidExplicitArgb32Fallback &&
-            (pmt->subtype == MEDIASUBTYPE_ARGB32 || pmt->subtype == MFVideoFormat_ARGB32) &&
-            !isCommon1080p60Mode(pmt->subtype, w, h, fpsNum, fpsDen))
-        {
-            const std::string skipGuid = guidToString(pmt->subtype);
-            char skipMsg[768] = {};
-            sprintf_s(skipMsg,
-                      "[DShow] skip SetFormat candidate cap[%d] %s guid=%s %dx%d: Blackmagic/broadcast-like ARGB32 fallback is not treated as a true selectable mode because HDYC 1920x1080 60fps is available",
                       i, subtypeName(pmt->subtype), skipGuid.c_str(), w, h);
             gcap_log_debug(skipMsg);
             freeMediaType(pmt);
@@ -1522,7 +1610,8 @@ bool DShowProvider::configureCaptureFormat(IAMStreamConfig *streamConfig)
 
 bool DShowProvider::isRawCandidate() const
 {
-    return (subtype_ == MEDIASUBTYPE_NV12 || subtype_ == MFVideoFormat_P010 || subtype_ == MEDIASUBTYPE_YUY2 || subtype_ == MEDIASUBTYPE_Y210 ||
+    return (subtype_ == MEDIASUBTYPE_NV12 || subtype_ == MEDIASUBTYPE_P010 || subtype_ == MEDIASUBTYPE_YUY2 || subtype_ == MEDIASUBTYPE_Y210 ||
+            isV210(subtype_) ||
             isHDYC(subtype_) || isUYVY(subtype_) ||
             subtype_ == MEDIASUBTYPE_RGB24 || subtype_ == MEDIASUBTYPE_RGB32 || subtype_ == MEDIASUBTYPE_ARGB32);
 }
@@ -1653,7 +1742,7 @@ void DShowProvider::noteDirectY210PreviewFailure(const char *reason, int rawWidt
 
     char msg[320] = {};
     sprintf_s(msg,
-              "[DShow] direct Y210 preview disabled: %s size=%dx%d stride=%d bytes=%llu -> fallback to ARGB bridge",
+              "[DShow] direct 10-bit 4:2:2 preview disabled: %s size=%dx%d stride=%d bytes=%llu -> fallback to ARGB bridge",
               reason ? reason : "unknown",
               rawWidth,
               rawHeight,
@@ -2245,9 +2334,14 @@ void DShowProvider::framePumpLoop()
         int w = 0, h = 0, stride = 0;
         const bool previewOnlyActive = (previewHwnd_ != nullptr);
         const bool directY210Allowed = (rawSubtype != MEDIASUBTYPE_Y210) || canUseDirectY210Preview(rw, rh, rstride, raw.size());
+        const int expectedV210Stride = ((rw + 5) / 6) * 16;
+        const bool directV210Allowed = !isV210(rawSubtype) ||
+                                       (!disableDirectY210Preview_.load() && rw > 0 && rh > 0 &&
+                                        rstride >= expectedV210Stride &&
+                                        raw.size() >= static_cast<size_t>(rstride) * static_cast<size_t>(rh));
         const bool canUseSharedRaw = pipeline_ && haveRaw && rawOnlyActive_ &&
-                                     (rawSubtype == MEDIASUBTYPE_NV12 || rawSubtype == MFVideoFormat_P010 || rawSubtype == MEDIASUBTYPE_YUY2 || rawSubtype == MEDIASUBTYPE_Y210) &&
-                                     directY210Allowed;
+                                     (rawSubtype == MEDIASUBTYPE_NV12 || rawSubtype == MEDIASUBTYPE_P010 || rawSubtype == MEDIASUBTYPE_YUY2 || rawSubtype == MEDIASUBTYPE_Y210 || isV210(rawSubtype)) &&
+                                     directY210Allowed && directV210Allowed;
         // DS preview + low-frequency ARGB callback coexist mode:
         //   - preview path still owns render/present timing when a preview window is active
         //   - frame-packet callback can still run from raw data
@@ -2292,7 +2386,7 @@ void DShowProvider::framePumpLoop()
                     pkt.data[0] = raw.data();
                     pkt.stride[0] = rstride;
                 }
-                else if (rawSubtype == MFVideoFormat_P010)
+                else if (rawSubtype == MEDIASUBTYPE_P010)
                 {
                     pkt.format = GCAP_FMT_P010;
                     pkt.plane_count = 2;
@@ -2304,6 +2398,13 @@ void DShowProvider::framePumpLoop()
                 else if (rawSubtype == MEDIASUBTYPE_Y210)
                 {
                     pkt.format = GCAP_FMT_Y210;
+                    pkt.plane_count = 1;
+                    pkt.data[0] = raw.data();
+                    pkt.stride[0] = rstride;
+                }
+                else if (isV210(rawSubtype))
+                {
+                    pkt.format = GCAP_FMT_V210;
                     pkt.plane_count = 1;
                     pkt.data[0] = raw.data();
                     pkt.stride[0] = rstride;
@@ -2430,7 +2531,7 @@ void DShowProvider::framePumpLoop()
                             probeCopySceneNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
                         }
                     }
-                    else if (rawSubtype == MFVideoFormat_P010)
+                    else if (rawSubtype == MEDIASUBTYPE_P010)
                     {
                         const uint8_t *y = raw.data();
                         const uint8_t *uv = raw.data() + (size_t)rstride * (size_t)rh;
@@ -2478,17 +2579,19 @@ void DShowProvider::framePumpLoop()
                             probeCopySceneNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
                         }
                     }
-                    else if (rawSubtype == MEDIASUBTYPE_Y210)
+                    else if (rawSubtype == MEDIASUBTYPE_Y210 || isV210(rawSubtype))
                     {
                         {
                             const auto t0 = std::chrono::steady_clock::now();
-                            uploaded = pipeline_->upload_y210_frame(raw.data(), rstride, rw, rh);
+                            uploaded = isV210(rawSubtype)
+                                           ? pipeline_->upload_v210_frame(raw.data(), rstride, rw, rh)
+                                           : pipeline_->upload_y210_frame(raw.data(), rstride, rw, rh);
                             const auto t1 = std::chrono::steady_clock::now();
                             probeUploadNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
                         }
                         if (!uploaded)
                         {
-                            noteDirectY210PreviewFailure("upload_y210_frame failed", rw, rh, rstride, raw.size());
+                            noteDirectY210PreviewFailure(isV210(rawSubtype) ? "upload_v210_frame failed" : "upload_y210_frame failed", rw, rh, rstride, raw.size());
                         }
                         if (uploaded)
                         {
@@ -2499,7 +2602,7 @@ void DShowProvider::framePumpLoop()
                         }
                         if (!uploaded && !disableDirectY210Preview_.load())
                         {
-                            noteDirectY210PreviewFailure("render_uploaded_yuv_to_fp16(Y210) failed", rw, rh, rstride, raw.size());
+                            noteDirectY210PreviewFailure(isV210(rawSubtype) ? "render_uploaded_yuv_to_fp16(v210 as Y210) failed" : "render_uploaded_yuv_to_fp16(Y210) failed", rw, rh, rstride, raw.size());
                         }
                         if (uploaded)
                         {
@@ -2510,7 +2613,7 @@ void DShowProvider::framePumpLoop()
                         }
                         if (!uploaded && !disableDirectY210Preview_.load())
                         {
-                            noteDirectY210PreviewFailure("copy_fp16_to_scene after Y210 failed", rw, rh, rstride, raw.size());
+                            noteDirectY210PreviewFailure(isV210(rawSubtype) ? "copy_fp16_to_scene after v210 failed" : "copy_fp16_to_scene after Y210 failed", rw, rh, rstride, raw.size());
                         }
                     }
                     if (uploaded)
@@ -2670,7 +2773,7 @@ void DShowProvider::framePumpLoop()
                                           callbackSourceName(lastCallbackSource_.load()),
                                           isRawCandidate() ? "YES" : "NO",
                                           rawSinkPlanned() ? "CUSTOM_V4_RAW_PREVIEW" : "NO",
-                                          canUseSharedRaw ? (rawSubtype == MEDIASUBTYPE_NV12 ? "NV12-direct" : (rawSubtype == MFVideoFormat_P010 ? "P010-direct" : (rawSubtype == MEDIASUBTYPE_Y210 ? "Y210-direct" : "YUY2-direct"))) : ((rawSubtype == MEDIASUBTYPE_Y210) ? "Y210-to-ARGB-fallback" : ((rawSubtype == MEDIASUBTYPE_RGB24 || rawSubtype == MEDIASUBTYPE_RGB32 || rawSubtype == MEDIASUBTYPE_ARGB32) ? "RGB-bridge" : (isHDYC(rawSubtype) ? "HDYC-to-ARGB" : (isUYVY(rawSubtype) ? "UYVY-to-ARGB" : "ARGB-bridge")))));
+                                          canUseSharedRaw ? (rawSubtype == MEDIASUBTYPE_NV12 ? "NV12-direct" : (rawSubtype == MEDIASUBTYPE_P010 ? "P010-direct" : (rawSubtype == MEDIASUBTYPE_Y210 ? "Y210-direct" : (isV210(rawSubtype) ? "v210-direct" : "YUY2-direct")))) : ((rawSubtype == MEDIASUBTYPE_Y210) ? "Y210-to-ARGB-fallback" : (isV210(rawSubtype) ? "v210-to-ARGB-fallback" : ((rawSubtype == MEDIASUBTYPE_RGB24 || rawSubtype == MEDIASUBTYPE_RGB32 || rawSubtype == MEDIASUBTYPE_ARGB32) ? "RGB-bridge" : (isHDYC(rawSubtype) ? "HDYC-to-ARGB" : (isUYVY(rawSubtype) ? "UYVY-to-ARGB" : "ARGB-bridge"))))));
                                 gcap_log_debug(msg);
                             }
                             vcb(&f, user);
@@ -3168,14 +3271,17 @@ gcap_status_t DShowProvider::startRecording(const char *pathUtf8)
     auto rec = std::make_unique<FfmpegVideoRecorder>();
     FfmpegVideoRecordConfig cfg{};
     cfg.path = pathUtf8;
+    cfg.segment_bytes = 2ULL * 1024 * 1024 * 1024;
+    cfg.segment_duration_ns = static_cast<uint64_t>(recordingSegmentDurationSeconds_) * 1'000'000'000ULL;
     cfg.width = width_;
     cfg.height = height_;
     cfg.fps_num = 30;
     cfg.fps_den = 1;
-    const int defaultBitrate = ffmpegUseHevcMain10(recFmt) ? 12000 : 8000;
-    cfg.bitrate_kbps = readEnvIntClamp("GCAP_FFMPEG_BITRATE_KBPS", defaultBitrate, 500, 80000);
-    cfg.input_format = recFmt;
-    cfg.force_hevc_main10 = ffmpegUseHevcMain10(recFmt);
+    if (!toFfmpegPixelFormat(recFmt, cfg.input_format))
+        return GCAP_ENOTSUP;
+    cfg.force_hevc_main10 = ffmpegUseHevc(recFmt);
+    cfg.bitrate_kbps = ffmpegRecommendedBitrateKbps(
+        cfg.width, cfg.height, cfg.fps_num, cfg.fps_den, cfg.input_format);
 
     std::string err;
     if (!rec->open(cfg, &err))
@@ -3209,10 +3315,18 @@ gcap_status_t DShowProvider::startRecording(const char *pathUtf8)
 
     char msg[512] = {};
     sprintf_s(msg,
-              "[DShow][Record] start FFmpeg MP4 recording: %dx%d %s input=%.2ffps output=30fps codec=%s bitrate=%dkbps mode=latest-frame-cfr audio=off",
+              "[DShow][Record] start FFmpeg MP4 recording: %dx%d %s input=%.2ffps output=30fps codec=%s bitrate=%dkbps mode=latest-frame-cfr audio=off segment=%us/2GiB",
               width_, height_, profileFormatName(recFmt), negotiatedFpsDen_ ? (double)negotiatedFpsNum_ / (double)negotiatedFpsDen_ : 0.0,
-              ffmpegRecordCodecName(recFmt), cfg.bitrate_kbps);
+              ffmpegRecordCodecName(recFmt), cfg.bitrate_kbps, recordingSegmentDurationSeconds_);
     dshow_log(msg);
+    return GCAP_OK;
+}
+
+gcap_status_t DShowProvider::setRecordingSegmentDuration(uint32_t seconds)
+{
+    if (recordingThreadRunning_.load())
+        return GCAP_ESTATE;
+    recordingSegmentDurationSeconds_ = seconds;
     return GCAP_OK;
 }
 
@@ -3381,7 +3495,11 @@ void DShowProvider::recordingWorkerLoop()
         lastFrameId = last.pkt.frame_id;
 
         FfmpegVideoFrameView view{};
-        view.format = last.pkt.format;
+        if (!toFfmpegPixelFormat(last.pkt.format, view.format))
+        {
+            ++recordingUnsupportedFrames_;
+            continue;
+        }
         view.width = last.pkt.width;
         view.height = last.pkt.height;
         view.data[0] = last.bytes.data() + last.planeOffset[0];

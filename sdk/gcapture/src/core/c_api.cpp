@@ -17,7 +17,6 @@
 #include "../audio/audio_manager.h"
 #include "gcap_audio.h"
 #include "../providers/dshow_signal_probe.h"
-#include "../providers/winmf_provider.h"
 
 #ifndef GCAPTURE_SDK_VERSION
 #define GCAPTURE_SDK_VERSION "1.0.0"
@@ -26,23 +25,9 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <wrl/client.h>
-#include <mmdeviceapi.h>
-#include <functiondiscoverykeys_devpkey.h>
 #include <wincodec.h>
 #pragma comment(lib, "ole32.lib")
 using Microsoft::WRL::ComPtr;
-
-static std::string w2utf8(const wchar_t *ws)
-{
-    if (!ws)
-        return {};
-    int len = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
-    if (len <= 0)
-        return {};
-    std::string out((size_t)len - 1, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), len, nullptr, nullptr);
-    return out;
-}
 
 static std::wstring utf8_to_wide_path(const char *s)
 {
@@ -51,8 +36,10 @@ static std::wstring utf8_to_wide_path(const char *s)
     const int len = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
     if (len <= 0)
         return {};
-    std::wstring out(static_cast<size_t>(len - 1), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s, -1, out.data(), len);
+    std::wstring out(static_cast<size_t>(len), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, out.data(), len) <= 0)
+        return {};
+    out.pop_back();
     return out;
 }
 
@@ -333,8 +320,6 @@ extern "C"
     {
         switch (backend)
         {
-        case GCAP_BACKEND_WINMF_CPU: return "WinMF CPU";
-        case GCAP_BACKEND_WINMF_GPU: return "WinMF GPU";
         case GCAP_BACKEND_DSHOW: return "DirectShow";
         case GCAP_BACKEND_AUTO: return "Auto";
         default: return "Unknown";
@@ -345,10 +330,7 @@ extern "C"
     {
         switch (source_kind)
         {
-        case GCAP_SOURCE_WINMF_GPU: return "WinMF GPU";
-        case GCAP_SOURCE_WINMF_CPU: return "WinMF CPU";
         case GCAP_SOURCE_DSHOW_RAWSINK: return "DShow RawSink";
-        case GCAP_SOURCE_DSHOW_RENDERER: return "DShow Renderer (legacy)";
         case GCAP_SOURCE_UNKNOWN:
         default: return "Unknown";
         }
@@ -364,8 +346,6 @@ extern "C"
         switch (backend)
         {
         case GCAP_BACKEND_DSHOW: return "DShow + FFmpeg MP4";
-        case GCAP_BACKEND_WINMF_CPU:
-        case GCAP_BACKEND_WINMF_GPU: return "Media Foundation Sink Writer";
         case GCAP_BACKEND_AUTO: return "Auto Recorder";
         default: return "Recorder";
         }
@@ -485,9 +465,6 @@ extern "C"
 #ifdef _WIN32
         if (backend == GCAP_BACKEND_DSHOW)
             return dshow_enum_video_caps_by_index(device_index, out_caps, max_caps);
-        // Current WinMF helper exposes unique pixel formats only. Keep this API backend-aware and conservative.
-        if (backend == GCAP_BACKEND_WINMF_CPU || backend == GCAP_BACKEND_WINMF_GPU || backend == GCAP_BACKEND_AUTO)
-            return 0;
         return 0;
 #else
         (void)backend; (void)device_index; (void)out_caps; (void)max_caps;
@@ -539,29 +516,6 @@ extern "C"
             return GCAP_OK;
         }
 
-        if (backend == GCAP_BACKEND_WINMF_CPU || backend == GCAP_BACKEND_WINMF_GPU || backend == GCAP_BACKEND_AUTO)
-        {
-            gcap_pixfmt_t formats[16] = {};
-            const int n = winmf_enum_supported_pixel_formats_by_index(device_index, formats, 16);
-            if (n <= 0)
-                return GCAP_ENOTSUP;
-            int best = -1;
-            int bestScore = -1;
-            for (int i = 0; i < n; ++i)
-            {
-                const int score = format_rank_for_backend(backend, formats[i]);
-                if (score > bestScore)
-                {
-                    bestScore = score;
-                    best = i;
-                }
-            }
-            if (best < 0)
-                return GCAP_ENOTSUP;
-            out_profile->format = formats[best];
-            out_profile->mode = GCAP_PROFILE_DEVICE_DEFAULT;
-            return GCAP_OK;
-        }
 #else
         (void)backend; (void)device_index;
 #endif
@@ -581,7 +535,7 @@ extern "C"
             std::vector<gcap_pixfmt_t> uniq;
             auto push_unique = [&](gcap_pixfmt_t fmt)
             {
-                if (fmt != GCAP_FMT_NV12 && fmt != GCAP_FMT_YUY2 && fmt != GCAP_FMT_Y210 && fmt != GCAP_FMT_P010 && fmt != GCAP_FMT_ARGB)
+                if (fmt != GCAP_FMT_NV12 && fmt != GCAP_FMT_YUY2 && fmt != GCAP_FMT_Y210 && fmt != GCAP_FMT_V210 && fmt != GCAP_FMT_P010 && fmt != GCAP_FMT_ARGB)
                     return;
                 for (auto e : uniq)
                     if (e == fmt)
@@ -597,8 +551,6 @@ extern "C"
                 out_formats[i] = uniq[static_cast<size_t>(i)];
             return n;
         }
-        if (backend == GCAP_BACKEND_WINMF_CPU || backend == GCAP_BACKEND_WINMF_GPU || backend == GCAP_BACKEND_AUTO)
-            return winmf_enum_supported_pixel_formats_by_index(device_index, out_formats, max_formats);
         return 0;
 #else
         (void)backend;
@@ -649,6 +601,13 @@ extern "C"
         return h->mgr.startRecording(path_utf8);
     }
 
+    gcap_status_t gcap_set_recording_segment_duration(gcap_handle h, uint32_t seconds)
+    {
+        if (!h)
+            return GCAP_EINVAL;
+        return h->mgr.setRecordingSegmentDuration(seconds);
+    }
+
     gcap_status_t gcap_stop_recording(gcap_handle h)
     {
         if (!h)
@@ -675,7 +634,6 @@ extern "C"
 
         const char *fmtName = gcap_pixfmt_name(fmt);
         const int inputDepth = gcap_pixfmt_bit_depth(fmt);
-        const int hevcMain10 = gcap_recording_uses_hevc_main10(fmt);
 
         copy_cstr(out->mode_name, sizeof(out->mode_name), gcap_recording_mode_name(backend));
         copy_cstr(out->input_format, sizeof(out->input_format), fmtName);
@@ -691,24 +649,24 @@ extern "C"
             if (fmt == GCAP_FMT_P010)
             {
                 copy_cstr(out->encoder_name, sizeof(out->encoder_name),
-                          "FFmpeg HEVC / H.265 Main10 (input P010 10-bit, output yuv420p10le, video-only)");
-                copy_cstr(out->output_format, sizeof(out->output_format), "yuv420p10le");
-                out->output_bit_depth = 10;
+                          "FFmpeg HEVC / H.265 (input P010 10-bit, video-only path)");
+                copy_cstr(out->output_format, sizeof(out->output_format), "HEVC");
+                out->output_bit_depth = 8;
             }
             else if (fmt == GCAP_FMT_Y210)
             {
                 copy_cstr(out->encoder_name, sizeof(out->encoder_name),
-                          "FFmpeg HEVC / H.265 Main10 (input Y210 10-bit 4:2:2, output yuv420p10le 10-bit 4:2:0, video-only)");
-                copy_cstr(out->output_format, sizeof(out->output_format), "yuv420p10le");
-                out->output_bit_depth = 10;
+                          "FFmpeg HEVC / H.265 (input Y210 10-bit 4:2:2, video-only path)");
+                copy_cstr(out->output_format, sizeof(out->output_format), "HEVC");
+                out->output_bit_depth = 8;
             }
             else
             {
                 char label[160] = {};
                 std::snprintf(label, sizeof(label),
-                              "FFmpeg H.264 / AVC (input %s, output yuv420p 8-bit, video-only)", fmtName);
+                              "FFmpeg H.264 / AVC (input %s, video-only path)", fmtName);
                 copy_cstr(out->encoder_name, sizeof(out->encoder_name), label);
-                copy_cstr(out->output_format, sizeof(out->output_format), "yuv420p");
+                copy_cstr(out->output_format, sizeof(out->output_format), "H.264");
                 out->output_bit_depth = 8;
             }
             // Current DShow FFmpeg recorder writes fixed output cadence.
@@ -717,26 +675,7 @@ extern "C"
             return GCAP_OK;
         }
 
-        out->video_only = 0;
-        if (hevcMain10)
-        {
-            char label[160] = {};
-            std::snprintf(label, sizeof(label),
-                          "Media Foundation HEVC / H.265 Encoder (Sink Writer, input %s / 10-bit)", fmtName);
-            copy_cstr(out->encoder_name, sizeof(out->encoder_name), label);
-            copy_cstr(out->output_format, sizeof(out->output_format), "HEVC Main10");
-            out->output_bit_depth = 10;
-        }
-        else
-        {
-            char label[160] = {};
-            std::snprintf(label, sizeof(label),
-                          "Media Foundation H.264 / AVC Encoder (Sink Writer, input %s / 8-bit)", fmtName);
-            copy_cstr(out->encoder_name, sizeof(out->encoder_name), label);
-            copy_cstr(out->output_format, sizeof(out->output_format), "H.264 8-bit");
-            out->output_bit_depth = 8;
-        }
-        return GCAP_OK;
+        return GCAP_ENOTSUP;
     }
 
     GCAP_API gcap_status_t gcap_get_recording_stats(gcap_handle h, gcap_recording_stats_t *out)
@@ -808,106 +747,6 @@ extern "C"
         default:
             return GCAP_ENOTSUP;
         }
-    }
-
-    GCAP_API gcap_status_t gcap_enumerate_audio_devices(gcap_audio_device_t *out, int max, int *count)
-    {
-        if (!out || max <= 0)
-            return GCAP_EINVAL;
-
-#ifndef _WIN32
-        if (count)
-            *count = 0;
-        return GCAP_ENOTSUP;
-#else
-        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-
-        ComPtr<IMMDeviceEnumerator> enumerator;
-        hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
-        if (FAILED(hr))
-        {
-            if (count)
-                *count = 0;
-            CoUninitialize();
-            return GCAP_EIO;
-        }
-
-        // Default endpoint id
-        std::wstring defaultId;
-        {
-            ComPtr<IMMDevice> def;
-            if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &def)))
-            {
-                wchar_t *wid = nullptr;
-                if (SUCCEEDED(def->GetId(&wid)) && wid)
-                {
-                    defaultId = wid;
-                    CoTaskMemFree(wid);
-                }
-            }
-        }
-
-        ComPtr<IMMDeviceCollection> coll;
-        hr = enumerator->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &coll);
-        if (FAILED(hr))
-        {
-            if (count)
-                *count = 0;
-            CoUninitialize();
-            return GCAP_EIO;
-        }
-
-        UINT n = 0;
-        coll->GetCount(&n);
-        if (count)
-            *count = (int)n;
-
-        UINT toCopy = (UINT)max;
-        if (toCopy > n)
-            toCopy = n;
-
-        for (UINT i = 0; i < toCopy; ++i)
-        {
-            ComPtr<IMMDevice> dev;
-            if (FAILED(coll->Item(i, &dev)))
-                continue;
-
-            // id
-            wchar_t *wid = nullptr;
-            std::wstring idW;
-            if (SUCCEEDED(dev->GetId(&wid)) && wid)
-            {
-                idW = wid;
-                CoTaskMemFree(wid);
-            }
-
-            // name
-            std::wstring nameW;
-            ComPtr<IPropertyStore> store;
-            if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &store)))
-            {
-                PROPVARIANT pv;
-                PropVariantInit(&pv);
-                if (SUCCEEDED(store->GetValue(PKEY_Device_FriendlyName, &pv)))
-                {
-                    if (pv.vt == VT_LPWSTR && pv.pwszVal)
-                        nameW = pv.pwszVal;
-                }
-                PropVariantClear(&pv);
-            }
-
-            std::string idU8 = w2utf8(idW.c_str());
-            std::string nameU8 = w2utf8(nameW.c_str());
-
-            memset(&out[i], 0, sizeof(out[i]));
-            strncpy(out[i].id, idU8.c_str(), sizeof(out[i].id) - 1);
-            strncpy(out[i].name, nameU8.c_str(), sizeof(out[i].name) - 1);
-            out[i].is_default = (!defaultId.empty() && idW == defaultId) ? 1 : 0;
-        }
-
-        CoUninitialize();
-        return GCAP_OK;
-#endif
     }
 
     GCAP_API gcap_status_t gcap_set_recording_audio_device(gcap_handle h, const char *device_id_utf8)
@@ -1029,18 +868,6 @@ extern "C"
             return GCAP_EINVAL;
 
         return h->mgr.setPreview(*desc);
-    }
-
-    GCAP_API gcap_status_t gcap_export_preview_scene_rgb10(gcap_handle h, const char *base_path_utf8,
-                                                           int export_raw, int export_tiff, int export_stats)
-    {
-        if (!h || !base_path_utf8 || !*base_path_utf8)
-            return GCAP_EINVAL;
-        return h->mgr.exportPreviewSceneRgb10(base_path_utf8,
-                                              export_raw != 0 ? GCAP_EXPORT_RAW_ALL : 0,
-                                              export_tiff != 0,
-                                              export_stats != 0,
-                                              false);
     }
 
     GCAP_API gcap_status_t gcap_export_snapshot(gcap_handle h, const gcap_snapshot_export_desc_t *desc,
@@ -1193,13 +1020,13 @@ extern "C"
         return GCAP_OK;
     }
 
-    extern "C" GCAP_API int gcap_get_audio_device_count(void)
+    extern "C" GCAP_API int gcap_audio_device_count(void)
     {
         auto list = gcap::audio::enumerate_devices();
         return static_cast<int>(list.size());
     }
 
-    extern "C" GCAP_API int gcap_enum_audio_devices(
+    extern "C" GCAP_API int gcap_audio_enum_devices(
         gcap_audio_device_t *out,
         int max_count)
     {
@@ -1222,29 +1049,77 @@ extern "C"
             out[i].sample_rate = d.sample_rate;
             out[i].bits_per_sample = d.bits_per_sample;
             out[i].is_float = d.is_float ? 1 : 0;
+            out[i].is_default = d.is_default ? 1 : 0;
         }
 
         return n;
     }
 
-    extern "C" GCAP_API int gcap_audio_device_count(void)
+    extern "C" GCAP_API int gcap_audio_find_device_for_capture(const char *capture_device_name_utf8,
+                                                               gcap_audio_device_t *out_device)
     {
-        return gcap_get_audio_device_count();
+        if (!capture_device_name_utf8 || !*capture_device_name_utf8 || !out_device)
+            return 0;
+
+        gcap::audio::device d;
+        if (!gcap::audio::find_device_for_capture_name(capture_device_name_utf8, d))
+            return 0;
+
+        memset(out_device, 0, sizeof(*out_device));
+        strncpy_s(out_device->id, d.id.c_str(), GCAP_AUDIO_ID_MAX - 1);
+        strncpy_s(out_device->name, d.name.c_str(), GCAP_AUDIO_NAME_MAX - 1);
+        out_device->channels = d.channels;
+        out_device->sample_rate = d.sample_rate;
+        out_device->bits_per_sample = d.bits_per_sample;
+        out_device->is_float = d.is_float ? 1 : 0;
+        out_device->is_default = d.is_default ? 1 : 0;
+        return 1;
     }
 
-    extern "C" GCAP_API int gcap_audio_enum_devices(gcap_audio_device_t *out_devices, int max_devices)
+    extern "C" GCAP_API int gcap_start_audio_monitoring(const gcap_audio_monitor_config_t *cfg)
     {
-        return gcap_enum_audio_devices(out_devices, max_devices);
+        std::string error;
+        const char *deviceId = (cfg && cfg->device_id && *cfg->device_id) ? cfg->device_id : nullptr;
+        if (!gcap::audio::start_monitoring(deviceId, &error))
+        {
+            if (!error.empty())
+                gcap::log_printf(GCAP_LOG_WARN, "[AudioMonitoring] start failed: %s", error.c_str());
+            return GCAP_EIO;
+        }
+        return GCAP_OK;
     }
 
-    extern "C" GCAP_API int gcap_start_audio_capture(const gcap_audio_capture_config_t *cfg)
+    extern "C" GCAP_API int gcap_start_dshow_audio_monitoring(const char *video_device_name_utf8,
+                                                            gcap_audio_device_t *out_source)
     {
-        (void)cfg;
-        return GCAP_ENOTSUP;
+        if (!video_device_name_utf8 || !*video_device_name_utf8)
+            return GCAP_EINVAL;
+
+        gcap::audio::device source;
+        std::string error;
+        if (!gcap::audio::start_dshow_monitoring(video_device_name_utf8, source, &error))
+        {
+            if (!error.empty())
+                gcap::log_printf(GCAP_LOG_WARN, "[AudioMonitoring][DShow] start failed: %s", error.c_str());
+            return GCAP_EIO;
+        }
+
+        if (out_source)
+        {
+            memset(out_source, 0, sizeof(*out_source));
+            strncpy_s(out_source->id, source.id.c_str(), _TRUNCATE);
+            strncpy_s(out_source->name, source.name.c_str(), _TRUNCATE);
+            out_source->channels = source.channels;
+            out_source->sample_rate = source.sample_rate;
+            out_source->bits_per_sample = source.bits_per_sample;
+            out_source->is_float = source.is_float ? 1 : 0;
+        }
+        return GCAP_OK;
     }
 
-    extern "C" GCAP_API void gcap_stop_audio_capture(void)
+    extern "C" GCAP_API void gcap_stop_audio_monitoring(void)
     {
+        gcap::audio::stop_monitoring();
     }
 
 } // extern "C"

@@ -48,6 +48,11 @@ else()
   message(WARNING "gai: ONNX Runtime package not found under ${ORT_ROOT}. Building stub-only AI DLL.")
 endif()
 
+# The top-level project enables AUTOMOC/AUTOUIC/AUTORCC for Qt apps; gai does
+# not use Qt, so turn them off for this target.
 set_target_properties(gai PROPERTIES
   OUTPUT_NAME "gai"
+  AUTOMOC OFF
+  AUTOUIC OFF
+  AUTORCC OFF
 )

@@ -6,20 +6,21 @@
 struct CaptureDeviceInfo
 {
     gcap_signal_status_t signal{};       // best-effort signal info
-    gcap_signal_status_t signalProbe{};  // raw DShow/MF probe result
+    gcap_signal_status_t signalProbe{};  // backend-specific signal/probe result
     gcap_signal_status_t negotiated{};   // actual format delivered to app
     QString deviceName;
     QString backendName;
     QString frameSource;
     QString pathName;
     QString captureFormat;
-    QString renderFormat;
-    QString audioInfo;
     QStringList supportedFormats;
     QStringList propertyPages;
+    QString sdkVersion;
+    QString backendLibraryVersion;
     QString driverVersion;
     QString firmwareVersion;
     QString serialNumber;
+    bool devicePropertiesApplicable = false;
 
     bool hasSignal() const { return signal.width > 0 && signal.height > 0; }
     bool hasSignalProbe() const { return signalProbe.width > 0 && signalProbe.height > 0; }

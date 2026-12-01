@@ -5,16 +5,34 @@ static QString pipelineToString(const DisplayOutputInfo::Pipeline &p)
     using Path = DisplayOutputInfo::Pipeline::Path;
     switch (p.path)
     {
-    case Path::WinMFGpu:
-        return QStringLiteral("NV12→RGBA: GPU path (WinMF GPU), Adapter: %1 (index %2)")
-            .arg(p.adapterName.isEmpty() ? QStringLiteral("(default)") : p.adapterName)
-            .arg(p.adapterIndex);
-    case Path::WinMFCpu:
-        return QStringLiteral("NV12→RGBA: CPU path (WinMF CPU)");
     case Path::DirectShow:
-        return QStringLiteral("NV12→RGBA: N/A (DirectShow backend)");
+        return QStringLiteral("DirectShow preview path");
+    case Path::Gvfg:
+        return QStringLiteral("GVFG preview path");
     default:
-        return QStringLiteral("NV12→RGBA: (unknown)");
+        return QStringLiteral("Preview path: unknown");
+    }
+}
+
+static QString previewGpuToString(const DisplayOutputInfo::Pipeline &p)
+{
+    using Path = DisplayOutputInfo::Pipeline::Path;
+
+    if (!p.adapterName.isEmpty())
+    {
+        if (p.adapterIndex >= 0)
+            return QStringLiteral("Preview GPU: %1 (DXGI index %2)").arg(p.adapterName).arg(p.adapterIndex);
+        return QStringLiteral("Preview GPU: %1").arg(p.adapterName);
+    }
+
+    switch (p.path)
+    {
+    case Path::Gvfg:
+        return QStringLiteral("Preview GPU: not reported by GVFG preview helper");
+    case Path::DirectShow:
+        return QStringLiteral("Preview GPU: not reported by active DirectShow renderer");
+    default:
+        return QStringLiteral("Preview GPU: unknown");
     }
 }
 
@@ -22,20 +40,7 @@ QString formatDisplayOutputInfo(const DisplayOutputInfo &info)
 {
     QStringList lines;
 
-    // 1) Video
-    if (info.video.size.isValid())
-    {
-        lines << QString("Video Format: %1x%2 @ %3 fps (Device Output)")
-                     .arg(info.video.size.width())
-                     .arg(info.video.size.height())
-                     .arg(info.video.fps, 0, 'f', 2);
-    }
-    else
-    {
-        lines << "Video Format: (unknown)";
-    }
-
-    // 2) Desktop
+    // 1) Desktop
     if (info.desktop.size.isValid())
     {
         lines << QString("Desktop: %1x%2 @ %3 Hz, %4 bpp")
@@ -49,7 +54,7 @@ QString formatDisplayOutputInfo(const DisplayOutputInfo &info)
         lines << "Desktop: (unknown)";
     }
 
-    // 3) Output color
+    // 2) Output color
     if (info.color.valid)
     {
         lines << QString("Output Color Depth: %1 bpc").arg(info.color.bitsPerColor);
@@ -62,8 +67,11 @@ QString formatDisplayOutputInfo(const DisplayOutputInfo &info)
         lines << "Output Color Info: unavailable";
     }
 
-    // 4) Pipeline
+    // 3) Pipeline
     lines << pipelineToString(info.pipe);
+    lines << QString("Preview Render Format: %1")
+                 .arg(info.pipe.renderFormat.isEmpty() ? QStringLiteral("(unknown)") : info.pipe.renderFormat);
+    lines << previewGpuToString(info.pipe);
 
     return lines.join('\n');
 }

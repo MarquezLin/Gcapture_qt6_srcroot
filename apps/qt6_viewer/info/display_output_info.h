@@ -5,13 +5,6 @@
 
 struct DisplayOutputInfo
 {
-    // ---- Video (what you render / show) ----
-    struct Video
-    {
-        QSize size;       // img.size()
-        double fps = 0.0; // avgFps_
-    } video;
-
     // ---- Desktop / Screen (Qt QScreen) ----
     struct Desktop
     {
@@ -36,17 +29,14 @@ struct DisplayOutputInfo
         enum class Path
         {
             Unknown = -1,
-            WinMFCpu = 0,
-            WinMFGpu = 1,
-            DirectShow = 2
+            DirectShow = 0,
+            Gvfg = 1
         };
 
         Path path = Path::Unknown;
-        QString adapterName; // "NVIDIA ..."
+        QString adapterName; // Actual preview-processing GPU when reported.
         int adapterIndex = -1;
-
-        // 你若想也可以加 negotiated pixfmt / bitdepth 等
-        // QString notes;
+        QString renderFormat; // Actual format used by the preview renderer.
     } pipe;
 };
 
