@@ -12,7 +12,7 @@
 
 namespace
 {
-QString gvfgEventName(gvfg_event_type_t type)
+QString gvfgEventName(int type)
 {
     switch (type)
     {
@@ -93,6 +93,8 @@ GvfgSource::~GvfgSource()
 QStringList GvfgSource::enumerateDevices()
 {
     gvfg_device_info_t devices[GVFG_MAX_DEVICES] = {};
+    for (gvfg_device_info_t &device : devices)
+        device.struct_size = sizeof(gvfg_device_info_t);
     const int n = gvfg_enumerate_devices(devices, GVFG_MAX_DEVICES);
     QStringList names;
     for (int i = 0; i < n; ++i)
@@ -450,7 +452,7 @@ bool GvfgSource::start(void *previewHwnd, int deviceIndex,
         return false;
     }
 
-    audioFormat_ = {};
+    audioFormat_ = {sizeof(gvfg_audio_format_t)};
     if (audioEnabled)
     {
         st = gvfg_get_channel_audio_format(handle_, GVFG_CHANNEL_0, &audioFormat_);
@@ -584,7 +586,7 @@ void GvfgSource::stop()
     if (handle_)
         gvfg_stop_channel(handle_, GVFG_CHANNEL_0);
     audioEnabled_ = false;
-    audioFormat_ = {};
+    audioFormat_ = {sizeof(gvfg_audio_format_t)};
     {
         std::lock_guard<std::mutex> lock(recordingMutex_);
         recordingWidth_ = 0;
@@ -608,7 +610,7 @@ void GvfgSource::audioReadLoop()
         if (stopRequested_.load(std::memory_order_acquire))
             break;
 
-        gvfg_audio_frame_t frame{};
+        gvfg_audio_frame_t frame{sizeof(gvfg_audio_frame_t)};
         const gvfg_status_t st = gvfg_read_channel_audio_frame(
             handle_, GVFG_CHANNEL_0, &frame, 200);
         if (st == GVFG_ETIMEOUT)
@@ -789,20 +791,29 @@ void GvfgSource::pollEvents()
 {
     if (!handle_)
         return;
-    gvfg_event_type_t eventType = GVFG_EVENT_UNKNOWN;
-    while (gvfg_poll_channel_event(handle_, GVFG_CHANNEL_0, &eventType, 0) == GVFG_OK)
+    gvfg_event_t event{sizeof(gvfg_event_t)};
+    while (gvfg_poll_channel_event(handle_, GVFG_CHANNEL_0, &event, 0) == GVFG_OK)
     {
-        emit eventOccurred(QStringLiteral("GVFG event %1").arg(gvfgEventName(eventType)));
+        const int eventType = event.type;
+        const gvfg_video_mode_t &mode = event.mode;
+        const QString modeText = !mode.connected
+            ? QStringLiteral("no signal")
+            : QStringLiteral("%1x%2 @ %3/%4")
+                  .arg(mode.width).arg(mode.height)
+                  .arg(mode.frame_rate_num).arg(mode.frame_rate_den);
+        emit eventOccurred(QStringLiteral("GVFG event %1 | %2 | after frame %3")
+                               .arg(gvfgEventName(eventType), modeText)
+                               .arg(event.last_frame_id));
         if (eventType == GVFG_EVENT_VIDEO_INPUT_UNPLUG)
         {
-            gvfg_signal_status_t status{};
+            gvfg_signal_status_t status{sizeof(gvfg_signal_status_t)};
             status.channel = GVFG_CHANNEL_0;
             cacheSignalStatus(status);
         }
         else if (eventType == GVFG_EVENT_VIDEO_FORMAT_CHANGED ||
                  eventType == GVFG_EVENT_VIDEO_INPUT_PLUGIN)
         {
-            gvfg_signal_status_t status{};
+            gvfg_signal_status_t status{sizeof(gvfg_signal_status_t)};
             if (gvfg_get_channel_signal_status(handle_, GVFG_CHANNEL_0, &status) == GVFG_OK)
                 cacheSignalStatus(status);
         }
@@ -827,7 +838,7 @@ void GvfgSource::pollEvents()
             }
             signalCv_.notify_all();
         }
-        eventType = GVFG_EVENT_UNKNOWN;
+        event = {sizeof(gvfg_event_t)};
     }
 }
 
@@ -836,7 +847,7 @@ bool GvfgSource::refreshSignalStatus()
     if (!handle_)
         return false;
 
-    gvfg_signal_status_t status{};
+    gvfg_signal_status_t status{sizeof(gvfg_signal_status_t)};
     if (gvfg_get_channel_signal_status(handle_, GVFG_CHANNEL_0, &status) != GVFG_OK)
         return false;
 
@@ -846,7 +857,7 @@ bool GvfgSource::refreshSignalStatus()
 
 gvfg_runtime_info_t GvfgSource::runtimeInfo() const
 {
-    gvfg_runtime_info_t info{};
+    gvfg_runtime_info_t info{sizeof(gvfg_runtime_info_t)};
     if (handle_)
         gvfg_get_channel_runtime_info(handle_, GVFG_CHANNEL_0, &info);
     return info;
@@ -940,7 +951,7 @@ void GvfgSource::readLoop()
         if (stopRequested_.load(std::memory_order_acquire))
             break;
 
-        gvfg_frame_t frame{};
+        gvfg_frame_t frame{sizeof(gvfg_frame_t)};
 #ifdef QT6_VIEWER_ENABLE_DELIVERY_DIAGNOSTICS
         const uint64_t osdEpochBefore = osdDiagnosticEpoch_.load(std::memory_order_acquire);
         bool osdRequested = false;

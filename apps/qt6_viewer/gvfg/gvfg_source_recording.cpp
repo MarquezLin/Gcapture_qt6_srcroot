@@ -485,7 +485,7 @@ void GvfgSource::recordingLoop()
         }
 
         RecordingSlot &queued = recordingSlots_[recordingSlotIndex];
-        gvfg_frame_t sourceFrame{};
+        gvfg_frame_t sourceFrame{sizeof(gvfg_frame_t)};
         sourceFrame.data = queued.rawData.data();
         sourceFrame.data_size = static_cast<uint64_t>(queued.rawData.size());
         sourceFrame.width = queued.width;
