@@ -31,6 +31,8 @@ void RegisterDialog::refreshDevices()
 {
     const int previousIndex = ui_->deviceCombo->currentData().toInt();
     gvfg_device_info_t devices[GVFG_MAX_DEVICES] = {};
+    for (gvfg_device_info_t &device : devices)
+        device.struct_size = sizeof(gvfg_device_info_t);
     const int count = gvfg_enumerate_devices(devices, GVFG_MAX_DEVICES);
 
     ui_->deviceCombo->clear();

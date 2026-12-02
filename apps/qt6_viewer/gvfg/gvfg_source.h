@@ -176,7 +176,7 @@ private:
     std::atomic_bool stopRequested_{false};
     std::atomic<float> audioVolume_{1.0f};
     bool audioEnabled_ = false;
-    gvfg_audio_format_t audioFormat_{};
+    gvfg_audio_format_t audioFormat_{sizeof(gvfg_audio_format_t)};
     mutable std::mutex recordingMutex_;
     std::mutex snapshotMutex_;
     std::condition_variable snapshotCv_;

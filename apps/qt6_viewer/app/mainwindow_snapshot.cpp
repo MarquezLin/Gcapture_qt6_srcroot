@@ -365,7 +365,7 @@ void MainWindow::onSnapshot()
         }
         else
         {
-            gvfg_frame_t source{};
+            gvfg_frame_t source{sizeof(gvfg_frame_t)};
             source.data = snapshot.rawData.constData();
             source.data_size = static_cast<uint64_t>(snapshot.rawData.size());
             source.width = snapshot.width;
