@@ -411,7 +411,6 @@ DShowCustomSinkFilter::DShowCustomSinkFilter(DShowRawRenderer *renderer) : rende
 
 DShowCustomSinkFilter::~DShowCustomSinkFilter()
 {
-    if (graph_) graph_->Release();
     if (clock_) clock_->Release();
     if (pin_) pin_->Release();
 }
@@ -511,16 +510,16 @@ STDMETHODIMP DShowCustomSinkFilter::QueryFilterInfo(FILTER_INFO *pInfo)
 }
 STDMETHODIMP DShowCustomSinkFilter::JoinFilterGraph(IFilterGraph *pGraph, LPCWSTR)
 {
+    // DirectShow filters hold the graph weakly; an AddRef here forms a
+    // graph<->filter cycle that keeps the graph and capture device alive.
     std::lock_guard<std::mutex> lock(mtx_);
-    if (graph_) graph_->Release();
     graph_ = pGraph;
-    if (graph_) graph_->AddRef();
     return S_OK;
 }
 STDMETHODIMP DShowCustomSinkFilter::QueryVendorInfo(LPWSTR *pVendorInfo)
 {
     if (!pVendorInfo) return E_POINTER;
-    const wchar_t *text = L"OpenAI";
+    const wchar_t *text = L"GIGABYTE";
     size_t bytes = (wcslen(text) + 1) * sizeof(wchar_t);
     *pVendorInfo = reinterpret_cast<LPWSTR>(CoTaskMemAlloc(bytes));
     if (!*pVendorInfo) return E_OUTOFMEMORY;

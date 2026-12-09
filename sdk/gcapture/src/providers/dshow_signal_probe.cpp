@@ -1109,24 +1109,14 @@ gcap_pixfmt_t gcap_subtype_to_pixfmt(const GUID &sub)
         gcap_is_dshow_fourcc_subtype(sub, gcap_make_fourcc('H', 'D', 'Y', 'C')) ||
         gcap_is_dshow_fourcc_subtype(sub, gcap_make_fourcc('U', 'Y', 'V', 'Y')))
         return GCAP_FMT_YUY2;
+    if (sub == MEDIASUBTYPE_P010)
+        return GCAP_FMT_P010;
     if (sub == MEDIASUBTYPE_Y210)
         return GCAP_FMT_Y210;
     if (gcap_is_dshow_fourcc_subtype(sub, gcap_make_fourcc('v', '2', '1', '0')))
         return GCAP_FMT_V210;
     if (sub == MEDIASUBTYPE_RGB24 || sub == MEDIASUBTYPE_RGB32 || sub == MEDIASUBTYPE_ARGB32)
         return GCAP_FMT_ARGB;
-#ifdef MEDIASUBTYPE_NV12
-    if (sub == MEDIASUBTYPE_NV12)
-        return GCAP_FMT_NV12;
-    if (sub == MEDIASUBTYPE_YUY2)
-        return GCAP_FMT_YUY2;
-    if (sub == MEDIASUBTYPE_P010)
-        return GCAP_FMT_P010;
-    if (sub == MEDIASUBTYPE_Y210)
-        return GCAP_FMT_Y210;
-    if (sub == MEDIASUBTYPE_ARGB32)
-        return GCAP_FMT_ARGB;
-#endif
     return GCAP_FMT_YUY2;
 }
 

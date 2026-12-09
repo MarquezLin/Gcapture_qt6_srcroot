@@ -43,8 +43,6 @@ QString recordModeLabel(const DirectShowSource &source)
 
 bool MainWindow::startDirectShowCapture(void *previewHwnd)
 {
-    (void)procAmpSettings_;
-
     DirectShowStartConfig config;
     config.deviceIndex = deviceIndex_;
     config.videoCallback = &MainWindow::s_vcb;
@@ -75,6 +73,11 @@ bool MainWindow::startDirectShowCapture(void *previewHwnd)
         return showCaptureErrorAndClose(QStringLiteral("start DirectShow"), result.status, result.failedApi);
 
     appendDebugLog(QStringLiteral("[MainWindow] DirectShow session started"));
+
+    const gcap_status_t procAmpStatus = directShow_->setProcAmp(procAmpSettings_);
+    if (procAmpStatus != GCAP_OK)
+        appendDebugLog(QStringLiteral("[ProcAmp] pre-start values not applied: %1")
+                           .arg(QString::fromUtf8(gcap_strerror(procAmpStatus))));
 
     startAudioMonitoring();
     updateRuntimeStatusUi();
