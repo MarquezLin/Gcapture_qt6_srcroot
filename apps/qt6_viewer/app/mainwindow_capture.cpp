@@ -259,14 +259,7 @@ void MainWindow::setupBackendControls()
         ui->checkZeroCopy->setVisible(gvfgSelected);
     if (ui->checkGvfgAvSync)
         ui->checkGvfgAvSync->setVisible(gvfgSelected);
-    if (ui->labelGvfgVolume)
-        ui->labelGvfgVolume->setVisible(gvfgSelected);
-    if (ui->sliderGvfgVolume)
-    {
-        ui->sliderGvfgVolume->setVisible(gvfgSelected);
-        ui->sliderGvfgVolume->setEnabled(gvfgSelected && ui->checkAudioMonitoring &&
-                                         ui->checkAudioMonitoring->isChecked());
-    }
+    updateGvfgAudioMixerUi(gvfgSelected);
 
     refreshPixelFormatOptions(false);
 }

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -559,6 +560,60 @@ void GvfgSource::setAudioVolume(float volume)
     if (playback_) gvfg_playback_set_volume(playback_, audioVolume_.load());
 }
 
+void GvfgSource::setAudioChannelGains(float left, float right)
+{
+    audioLeftGain_.store(std::clamp(left, 0.0f, 1.0f), std::memory_order_release);
+    audioRightGain_.store(std::clamp(right, 0.0f, 1.0f), std::memory_order_release);
+}
+
+void GvfgSource::takeAudioPeaks(float *left, float *right)
+{
+    *left = audioPeakLeft_.exchange(0.0f, std::memory_order_acq_rel);
+    *right = audioPeakRight_.exchange(0.0f, std::memory_order_acq_rel);
+}
+
+namespace
+{
+void storeMaxPeak(std::atomic<float> &peak, float value)
+{
+    float current = peak.load(std::memory_order_relaxed);
+    while (value > current &&
+           !peak.compare_exchange_weak(current, value, std::memory_order_acq_rel))
+    {
+    }
+}
+
+struct ChannelPeaks
+{
+    int left = 0;
+    int right = 0;
+};
+
+// PCM is 16-bit interleaved (enforced in start()). Gains are <= 1, so no clipping.
+// Returns the per-channel peak after the gains, as raw sample magnitudes.
+ChannelPeaks applyChannelGains(std::vector<uint8_t> &pcm, uint32_t channels, float left, float right)
+{
+    ChannelPeaks peaks;
+    if (channels == 0)
+        return peaks;
+    auto *samples = reinterpret_cast<int16_t *>(pcm.data());
+    const size_t frameCount = pcm.size() / (sizeof(int16_t) * channels);
+    const bool scale = channels >= 2 && (left != 1.0f || right != 1.0f);
+    for (size_t i = 0; i < frameCount; ++i)
+    {
+        int16_t *frame = samples + i * channels;
+        if (scale)
+        {
+            frame[0] = static_cast<int16_t>(std::lround(frame[0] * left));
+            frame[1] = static_cast<int16_t>(std::lround(frame[1] * right));
+        }
+        peaks.left = std::max(peaks.left, std::abs(static_cast<int>(frame[0])));
+        peaks.right = std::max(peaks.right, std::abs(static_cast<int>(frame[channels >= 2 ? 1 : 0])));
+    }
+    return peaks;
+}
+} // namespace
+
 void GvfgSource::requestStop()
 {
     {
@@ -652,6 +707,15 @@ void GvfgSource::audioReadLoop()
             }
         }
 #endif
+
+        // Recording already took its copy above; the gains affect monitoring only.
+        const ChannelPeaks peaks = applyChannelGains(pcm, audioFormat_.channels,
+                                                     audioLeftGain_.load(std::memory_order_acquire),
+                                                     audioRightGain_.load(std::memory_order_acquire));
+        // The playback helper applies Volume itself; fold it in so the meter is post-fader.
+        const float volume = audioVolume_.load(std::memory_order_acquire) / 32768.0f;
+        storeMaxPeak(audioPeakLeft_, peaks.left * volume);
+        storeMaxPeak(audioPeakRight_, peaks.right * volume);
 
         // Keep sending fresh PCM while the helper retries the monitor output.
         gvfg_playback_status_t playbackStatus;

@@ -133,6 +133,20 @@ QLabel#metricLabel4 {
     color: #8fa6ba;
 }
 
+QLabel#labelGvfgVolumeValue,
+QLabel#labelGvfgBalanceValue,
+QLabel#labelGvfgBalanceLeft,
+QLabel#labelGvfgBalanceRight {
+    color: #8fa6ba;
+}
+
+QLabel#labelGvfgVolumeValue:disabled,
+QLabel#labelGvfgBalanceValue:disabled,
+QLabel#labelGvfgBalanceLeft:disabled,
+QLabel#labelGvfgBalanceRight:disabled {
+    color: #4a5d6f;
+}
+
 QLabel#sectionTitle,
 QLabel#sectionTitleActions,
 QLabel#sectionTitlePreview,
@@ -548,6 +562,12 @@ QSlider::sub-page:horizontal:disabled {
 QSlider::handle:horizontal:disabled {
     background: #506170;
     border-color: #657684;
+}
+
+/* Balance is centred, so no fill from the left edge. */
+QSlider#sliderGvfgBalance::sub-page:horizontal,
+QSlider#sliderGvfgBalance::sub-page:horizontal:disabled {
+    background: transparent;
 }
 
 QScrollBar:vertical {

@@ -1000,7 +1000,6 @@ bool DShowProvider::enumerate(std::vector<gcap_device_info_t> &list)
                                     nameBuf, sizeof(nameBuf), nullptr, nullptr);
                 strncpy_s(di.name, nameBuf, sizeof(di.name) - 1);
                 di.caps = 0;
-                di.symbolic_link[0] = 'NULL';
                 list.push_back(di);
                 ++index;
             }
@@ -2012,14 +2011,10 @@ void DShowProvider::logCurrentStreamConfigFormat(const char *tag)
     int h = 0;
     int fpsNum = 0;
     int fpsDen = 0;
-    mediaTypeToVideoInfo(pmt, w, h, fpsNum, fpsDen);
-
-    if ((pmt->formattype == FORMAT_VideoInfo || pmt->formattype == FORMAT_VideoInfo2) &&
-        pmt->cbFormat >= sizeof(VIDEOINFOHEADER) && pmt->pbFormat)
+    if (mediaTypeToVideoInfo(pmt, w, h, fpsNum, fpsDen))
     {
-        VIDEOINFOHEADER *vih = reinterpret_cast<VIDEOINFOHEADER *>(pmt->pbFormat);
-        width_ = vih->bmiHeader.biWidth;
-        height_ = std::abs(vih->bmiHeader.biHeight);
+        width_ = w;
+        height_ = h;
         subtype_ = pmt->subtype;
         negotiatedFpsNum_ = fpsNum;
         negotiatedFpsDen_ = fpsDen;
