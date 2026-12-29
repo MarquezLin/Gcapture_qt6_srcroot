@@ -100,6 +100,9 @@ public:
     };
     RecordingSummary recordingSummary() const;
     QImage captureSnapshot(int timeoutMs, QString *error);
+    // Asks the read thread to convert the next video frame to BGRA and emit
+    // analysisFrameReady() once. Frames are converted only when requested.
+    void requestAnalysisFrame() { analysisFrameRequested_.store(true, std::memory_order_release); }
     Snapshot captureSnapshotData(int timeoutMs, QString *error);
 
     gvfg_signal_status_t signalStatus() const;
@@ -111,6 +114,9 @@ public:
 
 signals:
     void frameReady(const QImage &image);
+    // Emitted from the read thread; the image is null if the frame format
+    // cannot be converted to BGRA.
+    void analysisFrameReady(const QImage &image);
     void eventOccurred(const QString &message);
     void errorOccurred(const QString &message);
     void audioMonitoringChanged(bool connected, const QString &message);
@@ -174,6 +180,7 @@ private:
     mutable std::mutex playbackMutex_;
     std::atomic<uint64_t> latestVideoTimestampNs_{0};
     std::atomic_bool stopRequested_{false};
+    std::atomic_bool analysisFrameRequested_{false};
     std::atomic<float> audioVolume_{1.0f};
     bool audioEnabled_ = false;
     gvfg_audio_format_t audioFormat_{sizeof(gvfg_audio_format_t)};

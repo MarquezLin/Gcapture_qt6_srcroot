@@ -5,6 +5,10 @@
 #include <QCloseEvent>
 #include <QImage>
 #include <QSize>
+#include <QVector>
+
+struct AiDetection;
+class DetectionOverlay;
 
 class QLabel;
 
@@ -23,6 +27,10 @@ public:
     void setFrame(const QImage &img);
     void setImportedFrame(const QImage &img);
     void clearFrame();
+
+    // Boxes drawn over the live preview, in source frame pixels.
+    void setDetections(const QVector<AiDetection> &detections, const QSize &frameSize);
+    void clearDetections();
 
     // Resize the preview window once so the native preview host roughly matches
     // the actual source frame size. After that, users can freely resize the
@@ -45,6 +53,7 @@ private:
     Ui::previewwindow *ui;
     QLabel *importedImageLabel_ = nullptr;
     QImage importedImage_;
+    DetectionOverlay *detectionOverlay_ = nullptr;
 };
 
 #endif // PREVIEWWINDOW_H

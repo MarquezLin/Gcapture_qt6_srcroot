@@ -41,6 +41,8 @@ class DisplayInfoDialog;
 class ProcAmp;
 class previewwindow;
 class AiModuleLoader;
+class AiFrameAnalyzer;
+struct AiDetection;
 
 class MainWindow : public QMainWindow
 {
@@ -71,6 +73,7 @@ private slots:
     void onOpenDicomViewer();
 
     void on_btnPreview_clicked();
+    void onAiFrame(const QImage &image);
 
 private:
     Ui::MainWindow *ui;
@@ -116,6 +119,15 @@ private:
     QAction *openOsdToolAction_ = nullptr;
     OsdDialog *osdDialog_ = nullptr;
     std::unique_ptr<AiModuleLoader> aiModule_;
+    // Declared after aiModule_ so it is destroyed first; it uses the module.
+    std::unique_ptr<AiFrameAnalyzer> aiAnalyzer_;
+    QAction *aiDetectAction_ = nullptr;
+    bool aiDetectEnabled_ = false;
+    bool aiWarningLogged_ = false;
+    quint64 aiGeneration_ = 0;
+    int aiStatsFrames_ = 0;
+    qint64 aiStatsInferenceMs_ = 0;
+    qint64 aiStatsWindowStartMs_ = 0;
 
     qint64 lastPropsQueryMs_ = 0;
     std::optional<CaptureBackend> cachedDeviceCapsBackend_;
@@ -186,6 +198,13 @@ private:
     QString findDefaultAiModelPath() const;
     QString findDefaultAiTestImagePath() const;
     void runAiSmokeTest(const QString &imagePath);
+    void setupAiDetectAction();
+    void setAiDetectionEnabled(bool enabled);
+    void submitAiFrame(const QImage &frame);
+    void requestNextAiFrame();
+    void resetAiDetection();
+    void onAiAnalyzed(const QVector<AiDetection> &detections, const QSize &frameSize,
+                      qint64 elapsedMs, quint64 generation, const QString &error);
     void resetRuntimeTracking();
     void clearPreviewSurface();
     void closeCaptureSession();

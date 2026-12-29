@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -234,126 +235,198 @@ namespace
         return true;
     }
 
-    static void resizeBgraToRgbPlanarFloat(const unsigned char *src,
-                                           int srcW,
-                                           int srcH,
-                                           int srcStride,
-                                           int dstW,
-                                           int dstH,
-                                           std::vector<float> &dst)
+    // YuNet takes BGR planes with values 0..255 (OpenCV blobFromImage with no
+    // scaling). The image is scaled to fit the model input with its aspect
+    // ratio kept, placed at the top-left and padded with black, so a model
+    // coordinate maps back to the source by dividing by `scale`.
+    static void letterboxBgraToBgrPlanarFloat(const unsigned char *src,
+                                              int srcW,
+                                              int srcH,
+                                              int srcStride,
+                                              int dstW,
+                                              int dstH,
+                                              float scale,
+                                              std::vector<float> &dst)
     {
-        dst.assign(static_cast<size_t>(3) * static_cast<size_t>(dstW) * static_cast<size_t>(dstH), 0.0f);
         const size_t planeSize = static_cast<size_t>(dstW) * static_cast<size_t>(dstH);
-        float *dstR = dst.data();
+        dst.assign(planeSize * 3, 0.0f);
+        float *dstB = dst.data();
         float *dstG = dst.data() + planeSize;
-        float *dstB = dst.data() + planeSize * 2;
+        float *dstR = dst.data() + planeSize * 2;
 
-        for (int y = 0; y < dstH; ++y)
+        const int fitW = std::min(dstW, std::max(1, static_cast<int>(std::lround(srcW * scale))));
+        const int fitH = std::min(dstH, std::max(1, static_cast<int>(std::lround(srcH * scale))));
+
+        for (int y = 0; y < fitH; ++y)
         {
-            const int sy = std::min(srcH - 1, (y * srcH) / dstH);
-            const unsigned char *srcRow = src + sy * srcStride;
-            for (int x = 0; x < dstW; ++x)
+            const float fy = std::clamp((y + 0.5f) / scale - 0.5f, 0.0f, static_cast<float>(srcH - 1));
+            const int y0 = static_cast<int>(fy);
+            const int y1 = std::min(y0 + 1, srcH - 1);
+            const float wy = fy - static_cast<float>(y0);
+            const unsigned char *row0 = src + static_cast<size_t>(y0) * srcStride;
+            const unsigned char *row1 = src + static_cast<size_t>(y1) * srcStride;
+
+            for (int x = 0; x < fitW; ++x)
             {
-                const int sx = std::min(srcW - 1, (x * srcW) / dstW);
-                const unsigned char *p = srcRow + sx * 4;
-                const unsigned char b = p[0];
-                const unsigned char g = p[1];
-                const unsigned char r = p[2];
+                const float fx = std::clamp((x + 0.5f) / scale - 0.5f, 0.0f, static_cast<float>(srcW - 1));
+                const int x0 = static_cast<int>(fx);
+                const int x1 = std::min(x0 + 1, srcW - 1);
+                const float wx = fx - static_cast<float>(x0);
+
+                const unsigned char *p00 = row0 + x0 * 4;
+                const unsigned char *p01 = row0 + x1 * 4;
+                const unsigned char *p10 = row1 + x0 * 4;
+                const unsigned char *p11 = row1 + x1 * 4;
+                auto sample = [&](int ch)
+                {
+                    const float top = p00[ch] + (p01[ch] - p00[ch]) * wx;
+                    const float bottom = p10[ch] + (p11[ch] - p10[ch]) * wx;
+                    return top + (bottom - top) * wy;
+                };
+
                 const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(dstW) + static_cast<size_t>(x);
-                dstR[idx] = static_cast<float>(r) / 255.0f;
-                dstG[idx] = static_cast<float>(g) / 255.0f;
-                dstB[idx] = static_cast<float>(b) / 255.0f;
+                dstB[idx] = sample(0);
+                dstG[idx] = sample(1);
+                dstR[idx] = sample(2);
             }
         }
     }
 
-    static bool parseYunetOutput(const Ort::Value &output,
-                                 int srcW,
-                                 int srcH,
-                                 int modelW,
-                                 int modelH,
-                                 std::vector<FaceResult> &faces,
-                                 std::string &err)
+    static float intersectionOverUnion(const FaceResult &a, const FaceResult &b)
     {
+        const float x1 = std::max(a.x, b.x);
+        const float y1 = std::max(a.y, b.y);
+        const float x2 = std::min(a.x + a.w, b.x + b.w);
+        const float y2 = std::min(a.y + a.h, b.y + b.h);
+        const float inter = std::max(0.0f, x2 - x1) * std::max(0.0f, y2 - y1);
+        const float uni = a.w * a.h + b.w * b.h - inter;
+        return uni > 0.0f ? inter / uni : 0.0f;
+    }
+
+    // Decodes the raw YuNet (2023mar) heads the same way OpenCV's
+    // FaceDetectorYN does. For each stride s in {8, 16, 32} the model emits
+    // cls_s [1,N,1], obj_s [1,N,1], bbox_s [1,N,4] and kps_s [1,N,10], where
+    // N = (W/s) * (H/s) and anchor i sits at grid cell (i % cols, i / cols).
+    static bool decodeYunetOutputs(const std::vector<Ort::Value> &outputs,
+                                   const std::vector<std::string> &outputNames,
+                                   int modelW,
+                                   int modelH,
+                                   float scale,
+                                   int srcW,
+                                   int srcH,
+                                   std::vector<FaceResult> &faces,
+                                   std::string &err)
+    {
+        static constexpr int kStrides[] = {8, 16, 32};
+        static constexpr float kScoreThreshold = 0.6f;
+        static constexpr float kNmsThreshold = 0.3f;
+
         faces.clear();
-        if (!output.IsTensor())
+        if (modelW % 32 != 0 || modelH % 32 != 0)
         {
-            err = "Output is not a tensor.";
+            err = "YuNet input size must be a multiple of 32, got " + std::to_string(modelW) + "x" + std::to_string(modelH) + ".";
             return false;
         }
 
-        auto info = output.GetTensorTypeAndShapeInfo();
-        auto shape = info.GetShape();
-        const size_t elemCount = info.GetElementCount();
-        if (elemCount == 0)
-            return true;
-
-        const float *data = output.GetTensorData<float>();
-        if (!data)
+        auto headData = [&](const char *head, int stride, size_t anchors, size_t width, const float *&data)
         {
-            err = "Output tensor data is null.";
+            const std::string name = std::string(head) + "_" + std::to_string(stride);
+            for (size_t i = 0; i < outputs.size() && i < outputNames.size(); ++i)
+            {
+                if (outputNames[i] != name)
+                    continue;
+                if (!outputs[i].IsTensor())
+                {
+                    err = "Output " + name + " is not a tensor.";
+                    return false;
+                }
+                auto info = outputs[i].GetTensorTypeAndShapeInfo();
+                if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+                {
+                    err = "Output " + name + " is not float.";
+                    return false;
+                }
+                if (info.GetElementCount() != anchors * width)
+                {
+                    err = "Output " + name + " has " + std::to_string(info.GetElementCount()) + " elements, expected " +
+                          std::to_string(anchors * width) + ".";
+                    return false;
+                }
+                data = outputs[i].GetTensorData<float>();
+                return true;
+            }
+            err = "Model has no output named " + name + "; not a YuNet model.";
             return false;
-        }
+        };
 
-        size_t rows = 0;
-        size_t cols = 0;
-        if (shape.size() == 3)
+        std::vector<FaceResult> candidates;
+        for (int stride : kStrides)
         {
-            rows = static_cast<size_t>(shape[1] > 0 ? shape[1] : 0);
-            cols = static_cast<size_t>(shape[2] > 0 ? shape[2] : 0);
-        }
-        else if (shape.size() == 2)
-        {
-            rows = static_cast<size_t>(shape[0] > 0 ? shape[0] : 0);
-            cols = static_cast<size_t>(shape[1] > 0 ? shape[1] : 0);
-        }
-        else
-        {
-            err = "Unsupported output tensor rank for face parsing.";
-            return false;
-        }
+            const int cols = modelW / stride;
+            const int rows = modelH / stride;
+            const size_t anchors = static_cast<size_t>(cols) * static_cast<size_t>(rows);
 
-        if (cols < 15 || rows == 0)
-        {
-            err = "Output tensor shape is not compatible with YuNet-style [N,15] detections.";
-            return false;
-        }
+            const float *cls = nullptr;
+            const float *obj = nullptr;
+            const float *bbox = nullptr;
+            if (!headData("cls", stride, anchors, 1, cls) ||
+                !headData("obj", stride, anchors, 1, obj) ||
+                !headData("bbox", stride, anchors, 4, bbox))
+                return false;
 
-        const float scaleX = static_cast<float>(srcW) / static_cast<float>(modelW);
-        const float scaleY = static_cast<float>(srcH) / static_cast<float>(modelH);
-        const float scoreThreshold = 0.6f;
+            for (int r = 0; r < rows; ++r)
+            {
+                for (int c = 0; c < cols; ++c)
+                {
+                    const size_t idx = static_cast<size_t>(r) * static_cast<size_t>(cols) + static_cast<size_t>(c);
+                    const float clsScore = std::clamp(cls[idx], 0.0f, 1.0f);
+                    const float objScore = std::clamp(obj[idx], 0.0f, 1.0f);
+                    const float score = std::sqrt(clsScore * objScore);
+                    if (score < kScoreThreshold)
+                        continue;
 
-        for (size_t i = 0; i < rows; ++i)
-        {
-            const float *row = data + i * cols;
-            const float score = row[14];
-            if (score < scoreThreshold)
-                continue;
+                    const float *b = bbox + idx * 4;
+                    const float cx = (static_cast<float>(c) + b[0]) * stride;
+                    const float cy = (static_cast<float>(r) + b[1]) * stride;
+                    const float w = std::exp(b[2]) * stride;
+                    const float h = std::exp(b[3]) * stride;
 
-            FaceResult face;
-            face.x = row[0] * scaleX;
-            face.y = row[1] * scaleY;
-            face.w = row[2] * scaleX;
-            face.h = row[3] * scaleY;
-            face.score = score;
+                    // Model space -> source image space, clipped to the image.
+                    const float x1 = std::clamp((cx - w * 0.5f) / scale, 0.0f, static_cast<float>(srcW));
+                    const float y1 = std::clamp((cy - h * 0.5f) / scale, 0.0f, static_cast<float>(srcH));
+                    const float x2 = std::clamp((cx + w * 0.5f) / scale, 0.0f, static_cast<float>(srcW));
+                    const float y2 = std::clamp((cy + h * 0.5f) / scale, 0.0f, static_cast<float>(srcH));
+                    if (x2 - x1 <= 1.0f || y2 - y1 <= 1.0f)
+                        continue;
 
-            if (face.w <= 1.0f || face.h <= 1.0f)
-                continue;
-
-            face.x = std::max(0.0f, face.x);
-            face.y = std::max(0.0f, face.y);
-            if (face.x + face.w > srcW)
-                face.w = std::max(0.0f, static_cast<float>(srcW) - face.x);
-            if (face.y + face.h > srcH)
-                face.h = std::max(0.0f, static_cast<float>(srcH) - face.y);
-            if (face.w <= 1.0f || face.h <= 1.0f)
-                continue;
-
-            faces.push_back(face);
+                    FaceResult face;
+                    face.x = x1;
+                    face.y = y1;
+                    face.w = x2 - x1;
+                    face.h = y2 - y1;
+                    face.score = score;
+                    candidates.push_back(face);
+                }
+            }
         }
 
-        std::sort(faces.begin(), faces.end(), [](const FaceResult &a, const FaceResult &b)
+        std::sort(candidates.begin(), candidates.end(), [](const FaceResult &a, const FaceResult &b)
                   { return a.score > b.score; });
+
+        for (const FaceResult &cand : candidates)
+        {
+            bool suppressed = false;
+            for (const FaceResult &kept : faces)
+            {
+                if (intersectionOverUnion(cand, kept) > kNmsThreshold)
+                {
+                    suppressed = true;
+                    break;
+                }
+            }
+            if (!suppressed)
+                faces.push_back(cand);
+        }
         return true;
     }
 #endif
@@ -534,8 +607,10 @@ extern "C" GAI_API int gai_run_bgra_test(gai_handle h, const unsigned char *data
     {
         const int modelW = static_cast<int>(inst->inputTensorW);
         const int modelH = static_cast<int>(inst->inputTensorH);
+        const float scale = std::min(static_cast<float>(modelW) / static_cast<float>(width),
+                                     static_cast<float>(modelH) / static_cast<float>(height));
         std::vector<float> inputTensorValues;
-        resizeBgraToRgbPlanarFloat(data, width, height, stride, modelW, modelH, inputTensorValues);
+        letterboxBgraToBgrPlanarFloat(data, width, height, stride, modelW, modelH, scale, inputTensorValues);
 
         std::array<int64_t, 4> inputShape = {
             inst->inputTensorN,
@@ -584,9 +659,9 @@ extern "C" GAI_API int gai_run_bgra_test(gai_handle h, const unsigned char *data
         inst->lastRunReport = runReport.str();
 
         std::string parseErr;
-        if (!parseYunetOutput(outputValues[0], width, height, modelW, modelH, inst->lastFaces, parseErr))
+        if (!decodeYunetOutputs(outputValues, inst->outputNames, modelW, modelH, scale, width, height, inst->lastFaces, parseErr))
         {
-            inst->setError(std::string("Parse output failed: ") + parseErr);
+            inst->setError(std::string("Decode output failed: ") + parseErr);
             return GAI_STATUS_RUNTIME_ERROR;
         }
 

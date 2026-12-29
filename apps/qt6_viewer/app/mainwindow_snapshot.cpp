@@ -261,6 +261,7 @@ void MainWindow::onFrameArrived(const QImage &img)
         return;
     }
 #endif
+    submitAiFrame(img);
     if (!img.isNull() && previewWindow_)
         previewWindow_->setFrame(img);
     if (!img.isNull())

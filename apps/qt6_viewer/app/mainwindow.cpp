@@ -1,4 +1,5 @@
 #include "mainwindow.h"
+#include "ai/ai_frame_analyzer.h"
 #include "ai/ai_module_loader.h"
 #include "gcapture.h"
 #include "backend/capture_backend_catalog.h"
@@ -133,6 +134,7 @@ MainWindow::MainWindow(QWidget *parent)
 #if defined(_WIN32) && defined(QT6_VIEWER_ENABLE_GVFG_BACKEND)
     gvfg_ = new GvfgSource(this);
     connect(gvfg_, &GvfgSource::frameReady, this, &MainWindow::sigFrame, Qt::QueuedConnection);
+    connect(gvfg_, &GvfgSource::analysisFrameReady, this, &MainWindow::onAiFrame, Qt::QueuedConnection);
     connect(gvfg_, &GvfgSource::eventOccurred, this, [](const QString &message)
             { MainWindow::postLog(QStringLiteral("[GVFG] %1").arg(message)); }, Qt::QueuedConnection);
     connect(gvfg_, &GvfgSource::audioMonitoringChanged, this, [this](bool connected, const QString &message)
@@ -196,6 +198,7 @@ MainWindow::MainWindow(QWidget *parent)
     gcap_set_log_callback(sdkLogCallback, this);
     logStartupInfo();
     initializeAiModule();
+    setupAiDetectAction();
 }
 
 MainWindow::~MainWindow()
@@ -207,6 +210,7 @@ MainWindow::~MainWindow()
         gcap_set_log_callback(nullptr, nullptr);
         g_mainWindow = nullptr;
     }
+    aiAnalyzer_.reset();
     aiModule_.reset();
     delete rawInspectorDlg_;
     delete dicomViewerDlg_;

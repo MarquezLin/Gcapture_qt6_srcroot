@@ -1,10 +1,19 @@
 #include "mainwindow.h"
+#include "ai/ai_frame_analyzer.h"
 #include "ai/ai_module_loader.h"
+#include "previewwindow.h"
+#include "./ui_mainwindow.h"
+#if defined(_WIN32) && defined(QT6_VIEWER_ENABLE_GVFG_BACKEND)
+#include "gvfg/gvfg_source.h"
+#endif
 
+#include <QAction>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
 #include <QImage>
+#include <QMenu>
 #include <QRegularExpression>
 #include <QStringList>
 
@@ -56,6 +65,8 @@ void MainWindow::initializeAiModule()
     }
 
     postLog(QStringLiteral("[AI] load model OK: %1").arg(modelPath));
+    aiAnalyzer_ = std::make_unique<AiFrameAnalyzer>(aiModule_.get());
+    connect(aiAnalyzer_.get(), &AiFrameAnalyzer::analyzed, this, &MainWindow::onAiAnalyzed);
     const QString modelIoReport = aiModule_->modelIoReport();
     if (!modelIoReport.isEmpty())
     {
@@ -173,4 +184,121 @@ void MainWindow::runAiSmokeTest(const QString &imagePath)
                     .arg(QString::number(face.h, 'f', 1))
                     .arg(QString::number(face.score, 'f', 3)));
     }
+}
+
+void MainWindow::setupAiDetectAction()
+{
+    if (aiDetectAction_ || !ui->menuView)
+        return;
+
+    aiDetectAction_ = ui->menuView->addAction(tr("AI Face Detection"));
+    aiDetectAction_->setCheckable(true);
+    aiDetectAction_->setChecked(false);
+    aiDetectAction_->setEnabled(aiAnalyzer_ != nullptr);
+    if (!aiAnalyzer_)
+        aiDetectAction_->setToolTip(tr("The AI module or face model did not load; see the debug log."));
+    connect(aiDetectAction_, &QAction::toggled, this, &MainWindow::setAiDetectionEnabled);
+}
+
+void MainWindow::setAiDetectionEnabled(bool enabled)
+{
+    if (enabled && !aiAnalyzer_)
+        enabled = false;
+    if (aiDetectEnabled_ == enabled)
+        return;
+
+    aiDetectEnabled_ = enabled;
+    resetAiDetection();
+    postLog(QStringLiteral("[AI] live face detection %1").arg(enabled ? QStringLiteral("ON") : QStringLiteral("OFF")));
+    if (enabled)
+        requestNextAiFrame();
+}
+
+void MainWindow::resetAiDetection()
+{
+    // Results already in flight carry the old generation and are dropped.
+    ++aiGeneration_;
+    aiWarningLogged_ = false;
+    aiStatsFrames_ = 0;
+    aiStatsInferenceMs_ = 0;
+    aiStatsWindowStartMs_ = QDateTime::currentMSecsSinceEpoch();
+    if (previewWindow_)
+        previewWindow_->clearDetections();
+}
+
+void MainWindow::requestNextAiFrame()
+{
+#if defined(_WIN32) && defined(QT6_VIEWER_ENABLE_GVFG_BACKEND)
+    // GVFG converts a frame only when asked, so ask for one each time the
+    // analyzer becomes idle. DirectShow already delivers every frame as BGRA.
+    if (aiDetectEnabled_ && gvfg_ && gvfg_->isRunning())
+        gvfg_->requestAnalysisFrame();
+#endif
+}
+
+void MainWindow::onAiFrame(const QImage &image)
+{
+    if (!aiDetectEnabled_)
+        return;
+
+    if (image.isNull())
+    {
+        if (!aiWarningLogged_)
+        {
+            aiWarningLogged_ = true;
+            postLog(QStringLiteral("[AI] live frame cannot be converted to BGRA for the current pixel format; detection paused until the next start."), true);
+        }
+        return;
+    }
+    submitAiFrame(image);
+}
+
+void MainWindow::submitAiFrame(const QImage &frame)
+{
+    if (!aiDetectEnabled_ || !aiAnalyzer_ || frame.isNull())
+        return;
+    // A busy analyzer drops the frame; the newest frame wins next time.
+    aiAnalyzer_->tryAnalyze(frame, aiGeneration_);
+}
+
+void MainWindow::onAiAnalyzed(const QVector<AiDetection> &detections, const QSize &frameSize,
+                              qint64 elapsedMs, quint64 generation, const QString &error)
+{
+    if (generation == aiGeneration_ && aiDetectEnabled_)
+    {
+        if (!error.isEmpty())
+        {
+            if (!aiWarningLogged_)
+            {
+                aiWarningLogged_ = true;
+                postLog(QStringLiteral("[AI] live inference failed: %1 (further failures are not logged until the next start)").arg(error), true);
+            }
+        }
+        else
+        {
+            if (previewWindow_)
+                previewWindow_->setDetections(detections, frameSize);
+
+            ++aiStatsFrames_;
+            aiStatsInferenceMs_ += elapsedMs;
+            const qint64 now = QDateTime::currentMSecsSinceEpoch();
+            const qint64 windowMs = now - aiStatsWindowStartMs_;
+            if (windowMs >= 5000)
+            {
+                postLog(QStringLiteral("[AI] live: %1 frames in %2 s (%3 fps), inference avg %4 ms, %5x%6, faces=%7")
+                            .arg(aiStatsFrames_)
+                            .arg(windowMs / 1000.0, 0, 'f', 1)
+                            .arg(aiStatsFrames_ * 1000.0 / windowMs, 0, 'f', 1)
+                            .arg(aiStatsInferenceMs_ / static_cast<double>(aiStatsFrames_), 0, 'f', 1)
+                            .arg(frameSize.width())
+                            .arg(frameSize.height())
+                            .arg(detections.size()));
+                aiStatsFrames_ = 0;
+                aiStatsInferenceMs_ = 0;
+                aiStatsWindowStartMs_ = now;
+            }
+        }
+    }
+
+    requestNextAiFrame();
 }

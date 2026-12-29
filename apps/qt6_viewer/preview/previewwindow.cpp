@@ -1,5 +1,6 @@
 #include "previewwindow.h"
 #include "ui_previewwindow.h"
+#include "detection_overlay.h"
 
 #include <QGuiApplication>
 #include <QScreen>
@@ -24,6 +25,8 @@ previewwindow::previewwindow(QWidget *parent)
 
 previewwindow::~previewwindow()
 {
+    // The overlay is a window owned by the top-level window, not our child.
+    delete detectionOverlay_;
     delete ui;
 }
 
@@ -55,6 +58,7 @@ void previewwindow::clearFrame()
         importedImageLabel_->hide();
     }
     importedImage_ = QImage();
+    clearDetections();
 }
 
 QSize previewwindow::resizeToSourceContent(int sourceWidth, int sourceHeight)
@@ -140,4 +144,19 @@ void previewwindow::closeEvent(QCloseEvent *event)
 {
     event->ignore();
     hide();
+}
+
+void previewwindow::setDetections(const QVector<AiDetection> &detections, const QSize &frameSize)
+{
+    if (!ui || !ui->previewHost)
+        return;
+    if (!detectionOverlay_)
+        detectionOverlay_ = new DetectionOverlay(ui->previewHost);
+    detectionOverlay_->setDetections(detections, frameSize);
+}
+
+void previewwindow::clearDetections()
+{
+    if (detectionOverlay_)
+        detectionOverlay_->clearDetections();
 }

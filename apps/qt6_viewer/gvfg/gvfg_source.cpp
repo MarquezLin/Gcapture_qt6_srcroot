@@ -1097,6 +1097,9 @@ void GvfgSource::readLoop()
                 snapshotCv_.notify_all();
             }
 
+            if (analysisFrameRequested_.exchange(false, std::memory_order_acq_rel))
+                emit analysisFrameReady(frameToImage(frame));
+
             writeRecordingFrame(frame);
             const gvfg_status_t releaseStatus = gvfg_release_channel_frame(handle_, GVFG_CHANNEL_0, &frame);
             if (releaseStatus != GVFG_OK)

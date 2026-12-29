@@ -26,6 +26,7 @@ void MainWindow::resetRuntimeTracking()
     initialPreviewSizeApplied_ = false;
     lastFrameImage_ = QImage();
     rawSnapshot_.reset();
+    resetAiDetection();
 }
 
 void MainWindow::clearPreviewSurface()
@@ -33,6 +34,7 @@ void MainWindow::clearPreviewSurface()
     if (!previewWindow_)
         return;
 
+    resetAiDetection();
     previewWindow_->clearFrame();
     previewWindow_->update();
     previewWindow_->repaint();

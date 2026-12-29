@@ -120,6 +120,7 @@ bool MainWindow::startGvfgCapture(void *previewHwnd)
     if (sig.bit_depth >= 10)
         currentProfile_.format = GCAP_FMT_Y210;
 
+    requestNextAiFrame();
     MainWindow::postLog(QStringLiteral("[GVFG] started deviceIndex=%1 channel=%2; waiting for first frame")
                             .arg(deviceIndex_)
                             .arg(GVFG_CHANNEL_0));

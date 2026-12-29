@@ -60,6 +60,8 @@ set(VIEWER_SOURCES
   dicom/dicomviewerdialog.cpp
   ai/ai_module_loader.h
   ai/ai_module_loader.cpp
+  ai/ai_frame_analyzer.h
+  ai/ai_frame_analyzer.cpp
 )
 
 set(VIEWER_DESIGN_ASSETS
@@ -99,6 +101,8 @@ if (QT_VERSION_MAJOR GREATER_EQUAL 6)
     preview/previewwindow.h
     preview/previewwindow.cpp
     preview/previewwindow.ui
+    preview/detection_overlay.h
+    preview/detection_overlay.cpp
   )
 else()
   add_executable(qt6_viewer ${VIEWER_SOURCES})
