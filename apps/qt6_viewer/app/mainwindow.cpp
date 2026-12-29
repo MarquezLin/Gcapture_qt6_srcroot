@@ -28,7 +28,12 @@
 #include <QDesktopServices>
 #include <QUrl>
 #include <vector>
+#include <cmath>
+#include <cstdlib>
+#include <initializer_list>
 #include <QSignalBlocker>
+#include <QEvent>
+#include "audio_level_meter.h"
 #include "edid_reader.h"
 #include "rawinspectordialog.h"
 #include "dicomviewerdialog.h"
@@ -474,6 +479,96 @@ void MainWindow::setPreviewFullscreen(bool enabled)
     }
 }
 
+namespace
+{
+QString volumeDbText(int percent)
+{
+    if (percent <= 0)
+        return QStringLiteral("-inf dB");
+    return QStringLiteral("%1 dB").arg(20.0 * std::log10(percent / 100.0), 0, 'f', 1);
+}
+
+QString balanceText(int balance)
+{
+    if (balance == 0)
+        return QStringLiteral("Center");
+    return QStringLiteral("%1 %2%").arg(balance < 0 ? QLatin1Char('L') : QLatin1Char('R')).arg(std::abs(balance));
+}
+} // namespace
+
+void MainWindow::setupGvfgAudioMixer()
+{
+    if (ui->labelGvfgVolumeValue)
+        ui->labelGvfgVolumeValue->setText(volumeDbText(ui->sliderGvfgVolume->value()));
+    if (ui->labelGvfgBalanceValue)
+        ui->labelGvfgBalanceValue->setText(balanceText(ui->sliderGvfgBalance->value()));
+    ui->sliderGvfgBalance->installEventFilter(this);
+
+    connect(ui->sliderGvfgVolume, &QSlider::valueChanged, this, [this](int value)
+            {
+                ui->labelGvfgVolumeValue->setText(volumeDbText(value));
+#if defined(_WIN32) && defined(QT6_VIEWER_ENABLE_GVFG_BACKEND)
+                if (gvfg_)
+                    gvfg_->setAudioVolume(static_cast<float>(value) / 100.0f);
+#endif
+            });
+    connect(ui->sliderGvfgBalance, &QSlider::valueChanged, this, [this](int value)
+            {
+                ui->labelGvfgBalanceValue->setText(balanceText(value));
+#if defined(_WIN32) && defined(QT6_VIEWER_ENABLE_GVFG_BACKEND)
+                // Pan toward one side by lowering the opposite channel; center is unity on both.
+                if (gvfg_)
+                    gvfg_->setAudioChannelGains(value > 0 ? 1.0f - value / 100.0f : 1.0f,
+                                                value < 0 ? 1.0f + value / 100.0f : 1.0f);
+#endif
+            });
+
+#if defined(_WIN32) && defined(QT6_VIEWER_ENABLE_GVFG_BACKEND)
+    if (gvfg_)
+    {
+        gvfg_->setAudioVolume(static_cast<float>(ui->sliderGvfgVolume->value()) / 100.0f);
+        gvfg_->setAudioChannelGains(1.0f, 1.0f);
+    }
+
+    // ~30 Hz, the same refresh an OBS mixer meter uses.
+    audioMeterTimer_ = new QTimer(this);
+    audioMeterTimer_->setInterval(33);
+    connect(audioMeterTimer_, &QTimer::timeout, this, [this]()
+            {
+                float left = 0.0f;
+                float right = 0.0f;
+                if (gvfg_ && gvfg_->isRunning() && gvfg_->audioEnabled())
+                    gvfg_->takeAudioPeaks(&left, &right);
+                ui->meterGvfgAudio->setPeaks(left, right); });
+    audioMeterTimer_->start();
+#endif
+}
+
+void MainWindow::updateGvfgAudioMixerUi(bool gvfgSelected)
+{
+    const bool monitoring = ui->checkAudioMonitoring && ui->checkAudioMonitoring->isChecked();
+    const std::initializer_list<QWidget *> rows = {
+        ui->labelGvfgAudioLevel, ui->meterGvfgAudio,
+        ui->labelGvfgVolume, ui->widgetGvfgVolumeRow,
+        ui->labelGvfgBalance, ui->widgetGvfgBalanceRow};
+    for (QWidget *widget : rows)
+        widget->setVisible(gvfgSelected);
+    for (QWidget *widget : {static_cast<QWidget *>(ui->meterGvfgAudio), ui->widgetGvfgVolumeRow, ui->widgetGvfgBalanceRow})
+        widget->setEnabled(gvfgSelected && monitoring);
+    if (!monitoring)
+        ui->meterGvfgAudio->reset();
+}
+
+bool MainWindow::eventFilter(QObject *watched, QEvent *event)
+{
+    if (watched == ui->sliderGvfgBalance && event->type() == QEvent::MouseButtonDblClick)
+    {
+        ui->sliderGvfgBalance->setValue(0);
+        return true;
+    }
+    return QMainWindow::eventFilter(watched, event);
+}
+
 void MainWindow::setupRuntimeStatusTimer()
 {
     runtimeStatusTimer_ = new QTimer(this);
@@ -712,16 +807,9 @@ void MainWindow::setupConnections()
                     updateRuntimeStatusUi(); });
     }
 
-#if defined(_WIN32) && defined(QT6_VIEWER_ENABLE_GVFG_BACKEND)
-    if (ui->sliderGvfgVolume && gvfg_)
-    {
-        gvfg_->setAudioVolume(static_cast<float>(ui->sliderGvfgVolume->value()) / 100.0f);
-        connect(ui->sliderGvfgVolume, &QSlider::valueChanged, this, [this](int value)
-                {
-                    if (gvfg_)
-                        gvfg_->setAudioVolume(static_cast<float>(value) / 100.0f); });
-    }
+    setupGvfgAudioMixer();
 
+#if defined(_WIN32) && defined(QT6_VIEWER_ENABLE_GVFG_BACKEND)
     if (ui->checkZeroCopy)
         connect(ui->checkZeroCopy, &QCheckBox::toggled, this, [this](bool)
                 {
@@ -742,10 +830,7 @@ void MainWindow::setupConnections()
     {
         connect(ui->checkAudioMonitoring, &QCheckBox::toggled, this, [this](bool enabled)
                 {
-#if defined(_WIN32) && defined(QT6_VIEWER_ENABLE_GVFG_BACKEND)
-                    if (ui->sliderGvfgVolume)
-                        ui->sliderGvfgVolume->setEnabled(selectedBackend() == CaptureBackend::Gvfg && enabled);
-#endif
+                    updateGvfgAudioMixerUi(selectedBackend() == CaptureBackend::Gvfg);
                     updateRuntimeStatusUi();
                     const bool captureRunning = activeCaptureSource() != nullptr;
                     if (!captureRunning)

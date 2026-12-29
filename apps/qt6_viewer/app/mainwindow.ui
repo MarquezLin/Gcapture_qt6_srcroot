@@ -459,29 +459,153 @@ QPushButton#btnStop:pressed {
             </widget>
            </item>
            <item row="6" column="0">
+            <widget class="QLabel" name="labelGvfgAudioLevel">
+             <property name="text">
+              <string>Level</string>
+             </property>
+            </widget>
+           </item>
+           <item row="6" column="1">
+            <widget class="AudioLevelMeter" name="meterGvfgAudio"/>
+           </item>
+           <item row="7" column="0">
             <widget class="QLabel" name="labelGvfgVolume">
              <property name="text">
               <string>Volume</string>
              </property>
             </widget>
            </item>
-           <item row="6" column="1">
-            <widget class="QSlider" name="sliderGvfgVolume">
-             <property name="toolTip">
-              <string>GVFG WASAPI helper playback volume. Values above 100% apply PCM boost and may cause clipping. This does not change captured or recorded PCM audio.</string>
-             </property>
-             <property name="maximum">
-              <number>200</number>
-             </property>
-             <property name="value">
-              <number>100</number>
-             </property>
-             <property name="orientation">
-              <enum>Qt::Orientation::Horizontal</enum>
+           <item row="7" column="1">
+            <widget class="QWidget" name="widgetGvfgVolumeRow">
+             <layout class="QHBoxLayout" name="layoutGvfgVolumeRow">
+              <property name="spacing">
+               <number>6</number>
+              </property>
+              <property name="leftMargin">
+               <number>0</number>
+              </property>
+              <property name="topMargin">
+               <number>0</number>
+              </property>
+              <property name="rightMargin">
+               <number>0</number>
+              </property>
+              <property name="bottomMargin">
+               <number>0</number>
+              </property>
+              <item>
+               <widget class="QSlider" name="sliderGvfgVolume">
+                <property name="toolTip">
+                 <string>GVFG WASAPI helper playback volume. Values above 100% (0 dB) apply PCM boost and may cause clipping. This does not change captured or recorded PCM audio.</string>
+                </property>
+                <property name="maximum">
+                 <number>200</number>
+                </property>
+                <property name="value">
+                 <number>100</number>
+                </property>
+                <property name="orientation">
+                 <enum>Qt::Orientation::Horizontal</enum>
+                </property>
+               </widget>
+              </item>
+              <item>
+               <widget class="QLabel" name="labelGvfgVolumeValue">
+                <property name="minimumSize">
+                 <size>
+                  <width>58</width>
+                  <height>0</height>
+                 </size>
+                </property>
+                <property name="text">
+                 <string>0.0 dB</string>
+                </property>
+                <property name="alignment">
+                 <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignVCenter</set>
+                </property>
+               </widget>
+              </item>
+             </layout>
+            </widget>
+           </item>
+           <item row="8" column="0">
+            <widget class="QLabel" name="labelGvfgBalance">
+             <property name="text">
+              <string>Balance</string>
              </property>
             </widget>
            </item>
-           <item row="7" column="1">
+           <item row="8" column="1">
+            <widget class="QWidget" name="widgetGvfgBalanceRow">
+             <layout class="QHBoxLayout" name="layoutGvfgBalanceRow">
+              <property name="spacing">
+               <number>6</number>
+              </property>
+              <property name="leftMargin">
+               <number>0</number>
+              </property>
+              <property name="topMargin">
+               <number>0</number>
+              </property>
+              <property name="rightMargin">
+               <number>0</number>
+              </property>
+              <property name="bottomMargin">
+               <number>0</number>
+              </property>
+              <item>
+               <widget class="QLabel" name="labelGvfgBalanceLeft">
+                <property name="text">
+                 <string>L</string>
+                </property>
+               </widget>
+              </item>
+              <item>
+               <widget class="QSlider" name="sliderGvfgBalance">
+                <property name="toolTip">
+                 <string>Monitoring balance. Toward R lowers the left channel; toward L lowers the right channel. Double-click to center. This does not change captured or recorded PCM audio.</string>
+                </property>
+                <property name="minimum">
+                 <number>-100</number>
+                </property>
+                <property name="maximum">
+                 <number>100</number>
+                </property>
+                <property name="value">
+                 <number>0</number>
+                </property>
+                <property name="orientation">
+                 <enum>Qt::Orientation::Horizontal</enum>
+                </property>
+               </widget>
+              </item>
+              <item>
+               <widget class="QLabel" name="labelGvfgBalanceRight">
+                <property name="text">
+                 <string>R</string>
+                </property>
+               </widget>
+              </item>
+              <item>
+               <widget class="QLabel" name="labelGvfgBalanceValue">
+                <property name="minimumSize">
+                 <size>
+                  <width>58</width>
+                  <height>0</height>
+                 </size>
+                </property>
+                <property name="text">
+                 <string>Center</string>
+                </property>
+                <property name="alignment">
+                 <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignVCenter</set>
+                </property>
+               </widget>
+              </item>
+             </layout>
+            </widget>
+           </item>
+           <item row="9" column="1">
             <widget class="QCheckBox" name="checkGvfgAvSync">
              <property name="toolTip">
               <string>Check before Start to synchronize GVFG preview video and monitored audio. May add playback delay. The setting affects preview only.</string>
@@ -1123,6 +1247,13 @@ QPushButton#btnStop:pressed {
    </property>
   </action>
  </widget>
+ <customwidgets>
+  <customwidget>
+   <class>AudioLevelMeter</class>
+   <extends>QWidget</extends>
+   <header>audio_level_meter.h</header>
+  </customwidget>
+ </customwidgets>
  <resources>
   <include location="../resources.qrc"/>
  </resources>

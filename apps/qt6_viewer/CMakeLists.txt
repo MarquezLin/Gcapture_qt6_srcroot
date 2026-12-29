@@ -29,6 +29,8 @@ set(VIEWER_SOURCES
   state/raw_snapshot_buffer.cpp
   state/capture_runtime_tracker.h
   state/capture_runtime_tracker.cpp
+  widgets/audio_level_meter.h
+  widgets/audio_level_meter.cpp
   app/mainwindow_snapshot.cpp
   app/mainwindow.h
   app/mainwindow.ui
@@ -116,6 +118,7 @@ target_include_directories(qt6_viewer PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/backend
   ${CMAKE_CURRENT_SOURCE_DIR}/dshow
   ${CMAKE_CURRENT_SOURCE_DIR}/state
+  ${CMAKE_CURRENT_SOURCE_DIR}/widgets
   ${CMAKE_CURRENT_SOURCE_DIR}/dialogs/displayinfo
   ${CMAKE_CURRENT_SOURCE_DIR}/dialogs/inputinfo
   ${CMAKE_CURRENT_SOURCE_DIR}/dialogs/procamp

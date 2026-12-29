@@ -86,6 +86,11 @@ public:
     bool audioEnabled() const { return audioEnabled_; }
     gvfg_audio_format_t audioFormat() const { return audioFormat_; }
     void setAudioVolume(float volume);
+    // Monitoring only: scales the first two PCM channels before playback.
+    void setAudioChannelGains(float left, float right);
+    // Post-fader peak amplitude (0..1, above 1 clips) per channel since the last call.
+    // Mono input reports the same value for both channels.
+    void takeAudioPeaks(float *left, float *right);
     bool startRecording(const QString &path, int fpsNum, int fpsDen, int bitrateKbps,
                         uint32_t segmentDurationSeconds, int audioOffsetMs, QString *error);
     void stopRecording();
@@ -175,6 +180,10 @@ private:
     std::atomic<uint64_t> latestVideoTimestampNs_{0};
     std::atomic_bool stopRequested_{false};
     std::atomic<float> audioVolume_{1.0f};
+    std::atomic<float> audioLeftGain_{1.0f};
+    std::atomic<float> audioRightGain_{1.0f};
+    std::atomic<float> audioPeakLeft_{0.0f};
+    std::atomic<float> audioPeakRight_{0.0f};
     bool audioEnabled_ = false;
     gvfg_audio_format_t audioFormat_{sizeof(gvfg_audio_format_t)};
     mutable std::mutex recordingMutex_;

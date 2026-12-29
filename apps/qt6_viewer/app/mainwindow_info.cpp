@@ -509,14 +509,7 @@ void MainWindow::updateRuntimeStatusUi()
     ui->labelRecordingAudioOffset->setVisible(gvfgSelected);
     ui->spinRecordingAudioOffset->setVisible(gvfgSelected);
     ui->spinRecordingAudioOffset->setEnabled(gvfgSelected && !recording_);
-    if (ui->labelGvfgVolume)
-        ui->labelGvfgVolume->setVisible(gvfgSelected);
-    if (ui->sliderGvfgVolume)
-    {
-        ui->sliderGvfgVolume->setVisible(gvfgSelected);
-        ui->sliderGvfgVolume->setEnabled(gvfgSelected && ui->checkAudioMonitoring &&
-                                         ui->checkAudioMonitoring->isChecked());
-    }
+    updateGvfgAudioMixerUi(gvfgSelected);
 
     updateBrandDashboard();
 

@@ -51,6 +51,7 @@ public:
 
 protected:
     void closeEvent(QCloseEvent *event) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
 private slots:
     void onStart();
@@ -128,6 +129,7 @@ private:
     QFrame::Shape previewPanelFrameShape_ = QFrame::StyledPanel;
     bool debugDockWasVisible_ = false;
     QTimer *runtimeStatusTimer_ = nullptr;
+    QTimer *audioMeterTimer_ = nullptr;
     QString lastRuntimeStatusText_;
     QString lastGvfgRawStateKey_;
     bool suppressAuxDialogRefresh_ = false;
@@ -158,6 +160,8 @@ private:
     void setupPreviewWindow();
     void setPreviewFullscreen(bool enabled);
     void setupRuntimeStatusTimer();
+    void setupGvfgAudioMixer();
+    void updateGvfgAudioMixerUi(bool gvfgSelected);
     void setupDebugDock();
     void setupProcAmpAction();
     void setupRegisterTools();
